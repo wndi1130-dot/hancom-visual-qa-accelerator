@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.hwpx
+*.hwp
+*.png
+*.jpg
+*.jpeg
+*.receipt.json
+receipts.json
+queue.json
+review.json
+.venv/
+venv/
