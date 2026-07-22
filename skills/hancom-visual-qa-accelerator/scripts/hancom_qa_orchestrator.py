@@ -1104,6 +1104,9 @@ def _recorder_locked(
         }
         if normalized_staged != normalized_expected:
             raise OrchestratorError("EVIDENCE_HASH_MISMATCH")
+        receipt_id = matching_receipt.get("receiptId")
+        if receipt_id in (None, ""):
+            raise OrchestratorError("RECEIPT_STAGED_ID_MISSING")
         for raw_path, expected in normalized_expected.items():
             evidence_path = Path(raw_path)
             if not evidence_path.is_file() or file_sha256(evidence_path) != expected:
@@ -1118,27 +1121,13 @@ def _recorder_locked(
             raise OrchestratorError("COMPLETED_QUEUE_CONCURRENT_CHANGE")
         atomic_write_json(receipt_store, read_json(staged_store))
         atomic_write_json(completed_path, read_json(staged_completed))
-        return payload
+        return {**payload, "receiptId": str(receipt_id)}
     finally:
         for temporary in (review_path, staged_store, staged_completed):
             try:
                 temporary.unlink()
             except FileNotFoundError:
                 pass
-
-
-def _receipt_id_for_document(state_path: Path, state: Mapping[str, Any], document: Mapping[str, Any]) -> str:
-    store = _load_receipts(_receipt_store_path(state, state_path))
-    key = None
-    gate = document.get("gateResult")
-    if isinstance(gate, Mapping):
-        key = gate.get("receiptKey")
-    for receipt in reversed(store):
-        if key and receipt.get("key") == key:
-            return str(receipt.get("receiptId"))
-        if receipt.get("label") == document.get("label") and str(receipt.get("path")) == str(document.get("path")):
-            return str(receipt.get("receiptId"))
-    raise OrchestratorError("RECEIPT_ID_NOT_FOUND")
 
 
 def _cleanup_owned(opener_result: object) -> dict[str, Any]:
@@ -1310,9 +1299,15 @@ def prepare(state_path: Path) -> dict[str, Any]:
     target = state_path.expanduser().resolve(strict=False)
     with exclusive_state_lock(target, "prepare"):
         state = load_state(target)
-        if burst_lock_path(target).exists() or any(
+        burst = state.get("burst", {})
+        if (
+            burst_lock_path(target).exists()
+            or bool(burst.get("releasePending"))
+            or burst.get("ownerNonce") not in (None, "")
+            or any(
             document.get("state") in {"OPENING", "OPENED", "REVIEW_PENDING", "RECOVERY_REQUIRED"}
             for document in state["documents"]
+            )
         ):
             raise OrchestratorError("RECOVER_REQUIRED")
         _assert_pinned_inputs(state)
@@ -1478,6 +1473,12 @@ def burst_review(
                 **(document.get("openerResult") or {}),
                 "cleanup": cleanup,
             }
+            if not cleanup.get("ok"):
+                _append_error(document, "OWNED_HWP_CLEANUP_FAILED")
+                _touch_state(state, forced_status="RECOVERY_REQUIRED")
+                atomic_write_json(target, state)
+                append_journal(target, "burst-review-failed-cleanup", label=document["label"])
+                raise OrchestratorError("OWNED_HWP_CLEANUP_FAILED")
             state["burst"]["ownedRootProcessId"] = None
             _commit_lease_release(
                 target,
@@ -1495,13 +1496,16 @@ def burst_review(
             }
 
         try:
-            _recorder(
+            receipt_result = _recorder(
                 state,
                 target,
                 document,
                 document["reviewDraft"],
             )
-            document["receiptId"] = _receipt_id_for_document(target, state, document)
+            receipt_id = receipt_result.get("receiptId")
+            if receipt_id in (None, ""):
+                raise OrchestratorError("RECEIPT_ID_NOT_FOUND")
+            document["receiptId"] = str(receipt_id)
             document["state"] = "RECEIPTED"
             _touch_state(state)
             atomic_write_json(target, state)

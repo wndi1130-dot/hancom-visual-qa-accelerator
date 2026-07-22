@@ -42,11 +42,11 @@ v1.0은 제한된 비GUI 경계와 실제 GUI 경계의 DPI 차이 때문에 첫
 | 중단 복구 | 문서별 수동 재대기 | 완료 문서는 보존하고 남은 문서만 재준비; stale lease와 `releasePending`만 명시적으로 복구 |
 | 동시 실행 | 배치 전체의 명령 잠금 없음 | 프로세스 종료 시 해제되는 OS 명령 잠금과 nonce lease 사용 |
 | 영수증 저장 | 개별 스크립트 중심 | staging 검증, evidence SHA 재확인, 공유 저장소 OS 잠금 후 commit |
-| 한컴 소유권 | 기존 프로세스 수와 실행 PID 중심 | PID·생성시각·실행경로·open 시점 창 목록을 고정하고, 추가 창이나 PID 재사용 시 입력·종료 없이 실패 폐쇄 |
+| 한컴 소유권 | 기존 프로세스 수와 실행 PID 중심 | PID·생성시각·실행경로·open 시점 창 목록을 고정하고 종료 직전에 다시 확인; identity를 읽은 동일 process handle만 종료하고 `WM_CLOSE`는 사용하지 않음 |
 | 제출 모드 | 실행 인자에서 상속 비활성화 | 저장 상태를 다시 읽을 때도 상속·cache 0·idempotency 불변식을 강제 |
 | 입력 TOCTOU | queue 생성 시 SHA 확인 | review 직전과 receipt commit 직전에도 manifest·문서·plan SHA 재확인 |
 
-안전 수정본은 단위 테스트 27/27을 통과했습니다. 실제 한컴 복구 회귀에서는 H0 4종을 열어 최종 상태 `COMPLETE`와 4/4 `DONE_LIVE`를 확인하는 도중, 첫 `home_notice` 종료 단계에서 실제 프로세스 종료와 식별 조회가 경합하는 오류를 한 번 발견했습니다. 영수증과 증거를 보존한 채 해당 경합을 수정하고 명시적으로 복구·재시도했으며, 재조회로 프로세스 소멸을 확인한 경우에만 정상 종료로 처리합니다. 이 회귀 실행은 안전성 검증이며 위 성능 수치의 재측정이 아닙니다.
+안전 수정본은 단위 테스트 31/31을 통과했습니다. 실제 한컴 복구 회귀에서는 H0 4종을 열어 최종 상태 `COMPLETE`와 4/4 `DONE_LIVE`를 확인하는 도중, 첫 `home_notice` 종료 단계에서 실제 프로세스 종료와 식별 조회가 경합하는 오류를 한 번 발견했습니다. 영수증과 증거를 보존한 채 해당 경합을 수정하고 명시적으로 복구·재시도했으며, 재조회로 프로세스 소멸을 확인한 경우에만 정상 종료로 처리합니다. 이후 안전 검수에서 identity 조회와 강제 종료 사이의 PID 재사용 창도 제거해, `QUERY|TERMINATE` 권한의 동일 handle에서 identity를 확인하고 종료하도록 보강했습니다. 이 회귀 실행은 안전성 검증이며 위 성능 수치의 재측정이 아닙니다.
 
 ### 요구 사항
 
@@ -136,11 +136,11 @@ In v1.0, the restricted non-GUI boundary and actual GUI boundary reported differ
 | Interrupted work | Manual document requeue | Preserves terminal documents, prepares only remaining work, and explicitly recovers stale leases or `releasePending` |
 | Concurrency | No batch-wide command lock | Crash-released OS command lock plus a nonce lease |
 | Receipt commit | Individual-script flow | Staging validation, evidence SHA recheck, and a shared-store OS lock before commit |
-| Hancom ownership | Existing-process count and launch PID | Pins PID, creation time, executable path, and the open-time window set; extra windows or PID reuse fail closed without input or termination |
+| Hancom ownership | Existing-process count and launch PID | Pins PID, creation time, executable path, and the open-time window set, then rechecks them immediately before cleanup; terminates only the same process handle used for identity and never posts `WM_CLOSE` |
 | Submission mode | Disables inheritance at invocation | Revalidates zero inheritance/cache and idempotency invariants whenever persisted state is loaded |
 | Input TOCTOU | Checks SHA at queue creation | Rechecks manifest, document, and plan SHA before review and immediately before receipt commit |
 
-The safety-fixed candidate passed 27/27 unit tests. During a real Hancom recovery regression that opened all four H0 profiles and finished at `COMPLETE` with 4/4 `DONE_LIVE`, the first `home_notice` cleanup exposed one race between actual process exit and process-identity lookup. The evidence and receipt were preserved, the race was fixed, and the batch was explicitly recovered and retried. The implementation now treats the process as exited only after a second snapshot confirms that it disappeared. This run verifies recovery safety; it is not a rerun of the performance benchmark above.
+The safety-fixed candidate passed 31/31 unit tests. During a real Hancom recovery regression that opened all four H0 profiles and finished at `COMPLETE` with 4/4 `DONE_LIVE`, the first `home_notice` cleanup exposed one race between actual process exit and process-identity lookup. The evidence and receipt were preserved, the race was fixed, and the batch was explicitly recovered and retried. The implementation now treats the process as exited only after a second snapshot confirms that it disappeared. A later safety review also closed the PID-reuse window between identity lookup and force termination: identity and termination now use the same handle opened with `QUERY|TERMINATE` rights. This run verifies recovery safety; it is not a rerun of the performance benchmark above.
 
 ### Requirements
 

@@ -18,7 +18,7 @@ Use this skill to prepare many HWPX checks without GUI work, then finish them in
 - Never accept a receipt without matching file, plan, runtime, gate-script, environment, review scope, unexpired TTL, and existing image evidence.
 - Never treat a generic accessibility match for `보안` as a warning dialog; require an owned modal and an exact warning phrase.
 - Never auto-steal a burst lease or terminate an Hwp process the orchestrator did not launch.
-- Never treat a PID alone as process ownership; require the recorded creation time, executable identity, and expected window handle before cleanup.
+- Never treat a PID or HWND alone as ownership. Recheck the recorded creation time, executable identity, and complete expected window set immediately before cleanup; read identity and terminate through the same process handle, and never post `WM_CLOSE`.
 - If an Hwp process already exists or appears during a burst, preserve the user's windows, stop automatic progression, and require a new explicit foreground action.
 
 ## Workflow

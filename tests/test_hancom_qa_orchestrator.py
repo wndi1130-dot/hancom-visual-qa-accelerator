@@ -563,15 +563,21 @@ class OrchestratorTests(unittest.TestCase):
             {"windowHandle": 10, "processId": 321, "title": "document.hwpx - 한글"},
             {"windowHandle": 11, "processId": 321, "title": "빈 문서 1 - 한글"},
         ]
-        user32 = MagicMock()
+        kernel32 = MagicMock()
+        kernel32.OpenProcess.return_value = 77
+        kernel32.TerminateProcess.return_value = True
         with patch.object(
             opener_v1,
             "hwp_processes",
-            side_effect=[[current], [], []],
+            side_effect=[[current], [current], []],
         ), patch.object(opener_v1, "visible_windows", return_value=windows), patch.object(
             opener_v1.ctypes,
             "WinDLL",
-            return_value=user32,
+            return_value=kernel32,
+        ), patch.object(
+            opener_v1,
+            "process_identity_from_handle",
+            return_value=expected,
         ):
             result = opener_v1.cleanup_launched_hwp(
                 321,
@@ -581,11 +587,89 @@ class OrchestratorTests(unittest.TestCase):
                 expected_windows=windows,
             )
         self.assertTrue(result["ok"])
-        self.assertEqual(result["wmCloseWindowHandles"], [10, 11])
-        self.assertEqual(
-            [call.args[0] for call in user32.PostMessageW.call_args_list],
-            [10, 11],
+        self.assertEqual(result["wmCloseWindowHandles"], [])
+        self.assertTrue(result["gracefulWindowCloseSkipped"])
+        self.assertEqual(result["terminatedProcessIds"], [321])
+        kernel32.OpenProcess.assert_called_once_with(
+            opener_v1.PROCESS_QUERY_LIMITED_INFORMATION | opener_v1.PROCESS_TERMINATE,
+            False,
+            321,
         )
+        kernel32.TerminateProcess.assert_called_once_with(77, 1)
+
+    def test_cleanup_never_terminates_reused_pid_at_action_handle(self) -> None:
+        expected = {
+            "processId": 321,
+            "creationTime100ns": 10,
+            "imagePath": r"C:\\Hwp.exe",
+        }
+        current = {**expected, "parentProcessId": 1, "exeName": "Hwp.exe"}
+        reused = {**expected, "creationTime100ns": 11}
+        windows = [{"windowHandle": 10, "processId": 321, "title": "document.hwpx - 한글"}]
+        kernel32 = MagicMock()
+        kernel32.OpenProcess.return_value = 77
+        with patch.object(
+            opener_v1,
+            "hwp_processes",
+            side_effect=[[current], [current], [current]],
+        ), patch.object(opener_v1, "visible_windows", return_value=windows), patch.object(
+            opener_v1.ctypes,
+            "WinDLL",
+            return_value=kernel32,
+        ), patch.object(
+            opener_v1,
+            "process_identity_from_handle",
+            return_value=reused,
+        ):
+            result = opener_v1.cleanup_launched_hwp(
+                321,
+                expected_root_identity=expected,
+                expected_window_handle=10,
+                expected_window_identity=expected,
+                expected_windows=windows,
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["terminatedProcessIds"], [])
+        kernel32.TerminateProcess.assert_not_called()
+
+    def test_cleanup_rechecks_windows_immediately_before_terminate(self) -> None:
+        expected = {
+            "processId": 321,
+            "creationTime100ns": 10,
+            "imagePath": r"C:\\Hwp.exe",
+        }
+        current = {**expected, "parentProcessId": 1, "exeName": "Hwp.exe"}
+        initial = [{"windowHandle": 10, "processId": 321, "title": "document.hwpx - 한글"}]
+        changed = initial + [{"windowHandle": 11, "processId": 321, "title": "user window"}]
+        kernel32 = MagicMock()
+        kernel32.OpenProcess.return_value = 77
+        with patch.object(
+            opener_v1,
+            "hwp_processes",
+            side_effect=[[current], [current], [current]],
+        ), patch.object(
+            opener_v1,
+            "visible_windows",
+            side_effect=[initial, changed],
+        ), patch.object(
+            opener_v1.ctypes,
+            "WinDLL",
+            return_value=kernel32,
+        ), patch.object(
+            opener_v1,
+            "process_identity_from_handle",
+            return_value=expected,
+        ):
+            result = opener_v1.cleanup_launched_hwp(
+                321,
+                expected_root_identity=expected,
+                expected_window_handle=10,
+                expected_window_identity=expected,
+                expected_windows=initial,
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failureCode"], "OWNED_HWP_WINDOWS_CHANGED_BEFORE_TERMINATE")
+        kernel32.TerminateProcess.assert_not_called()
 
     def test_hwp_process_snapshot_tolerates_only_verified_exit_race(self) -> None:
         basic = {
@@ -731,8 +815,10 @@ class OrchestratorTests(unittest.TestCase):
         evidence = self.root / "final.png"
         evidence.write_bytes(b"final-image")
 
-        with patch.object(orchestrator, "_recorder", return_value={"ok": True}), patch.object(
-            orchestrator, "_receipt_id_for_document", return_value="receipt-1"
+        with patch.object(
+            orchestrator,
+            "_recorder",
+            return_value={"ok": True, "receiptId": "receipt-1"},
         ), patch.object(
             orchestrator, "_cleanup_owned", return_value={"ok": True}
         ) as cleanup, patch.object(
@@ -756,6 +842,58 @@ class OrchestratorTests(unittest.TestCase):
         self.assertFalse(orchestrator.burst_lock_path(self.state_path).exists())
         cleanup.assert_called_once_with(current["openerResult"])
         open_next.assert_not_called()
+
+    def test_prepare_rejects_release_pending_until_explicit_recover(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["documents"][0]["state"] = "REVIEWED_FAIL"
+        state["burst"].update(
+            {
+                "ownerNonce": "owner",
+                "batchNonce": state["batchNonce"],
+                "releasePending": True,
+                "currentDocument": state["documents"][0]["path"],
+            }
+        )
+        orchestrator.atomic_write_json(self.state_path, state)
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "RECOVER_REQUIRED"):
+            orchestrator.prepare(self.state_path)
+
+    def test_visual_fail_cleanup_failure_keeps_lease_for_recovery(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        current = state["documents"][0]
+        current["state"] = "REVIEW_PENDING"
+        current["reviewDraft"] = orchestrator.build_review_draft(
+            current, "E" * 64, "document.hwpx"
+        )
+        current["openerResult"] = {"launchProcessId": 321}
+        state["burst"].update(
+            {
+                "ownerNonce": "owner",
+                "batchNonce": state["batchNonce"],
+                "environmentFingerprint": "E" * 64,
+                "currentDocument": current["path"],
+                "ownedRootProcessId": 321,
+            }
+        )
+        orchestrator.atomic_write_json(self.state_path, state)
+        self._write_lease(state)
+        with patch.object(
+            orchestrator,
+            "_cleanup_owned",
+            return_value={"ok": False, "failureCode": "PROCESS_IDENTITY_MISMATCH"},
+        ):
+            with self.assertRaisesRegex(
+                orchestrator.OrchestratorError,
+                "OWNED_HWP_CLEANUP_FAILED",
+            ):
+                orchestrator.burst_review(self.state_path, "owner", "fail")
+        after = orchestrator.load_state(self.state_path)
+        self.assertEqual(after["status"], "RECOVERY_REQUIRED")
+        self.assertEqual(after["burst"]["ownerNonce"], "owner")
+        self.assertTrue(orchestrator.burst_lock_path(self.state_path).exists())
+        self.assertIn("OWNED_HWP_CLEANUP_FAILED", after["documents"][0]["errors"])
 
     def test_public_source_has_no_private_path_or_secret_markers(self) -> None:
         repository = Path(__file__).resolve().parents[1]

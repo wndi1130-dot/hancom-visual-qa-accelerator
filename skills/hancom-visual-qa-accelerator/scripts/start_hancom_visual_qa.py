@@ -88,12 +88,7 @@ def sha256_json(value: object) -> str:
     return hashlib.sha256(payload).hexdigest().upper()
 
 
-def process_identity(process_id: int) -> dict[str, Any]:
-    """Return PID-reuse-resistant identity for a live Windows process."""
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
+def configure_process_identity_api(kernel32: object) -> None:
     kernel32.GetProcessTimes.argtypes = [
         wintypes.HANDLE,
         ctypes.POINTER(FILETIME),
@@ -109,37 +104,56 @@ def process_identity(process_id: int) -> dict[str, Any]:
         ctypes.POINTER(wintypes.DWORD),
     ]
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+
+def process_identity_from_handle(
+    kernel32: object,
+    handle: object,
+    process_id: int,
+) -> dict[str, Any]:
+    """Read a PID-reuse-resistant identity from an already pinned handle."""
+
+    created = FILETIME()
+    exited = FILETIME()
+    kernel = FILETIME()
+    user = FILETIME()
+    if not kernel32.GetProcessTimes(
+        handle,
+        ctypes.byref(created),
+        ctypes.byref(exited),
+        ctypes.byref(kernel),
+        ctypes.byref(user),
+    ):
+        raise OSError(ctypes.get_last_error(), f"GetProcessTimes failed for PID {process_id}")
+    size = wintypes.DWORD(32768)
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+        raise OSError(
+            ctypes.get_last_error(),
+            f"QueryFullProcessImageNameW failed for PID {process_id}",
+        )
+    created_value = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+    return {
+        "processId": int(process_id),
+        "creationTime100ns": created_value,
+        "imagePath": os.path.normcase(os.path.abspath(buffer.value)),
+    }
+
+
+def process_identity(process_id: int) -> dict[str, Any]:
+    """Return PID-reuse-resistant identity for a live Windows process."""
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    configure_process_identity_api(kernel32)
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, process_id)
     if not handle:
         raise OSError(ctypes.get_last_error(), f"OpenProcess failed for PID {process_id}")
     try:
-        created = FILETIME()
-        exited = FILETIME()
-        kernel = FILETIME()
-        user = FILETIME()
-        if not kernel32.GetProcessTimes(
-            handle,
-            ctypes.byref(created),
-            ctypes.byref(exited),
-            ctypes.byref(kernel),
-            ctypes.byref(user),
-        ):
-            raise OSError(ctypes.get_last_error(), f"GetProcessTimes failed for PID {process_id}")
-        size = wintypes.DWORD(32768)
-        buffer = ctypes.create_unicode_buffer(size.value)
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
-            raise OSError(
-                ctypes.get_last_error(),
-                f"QueryFullProcessImageNameW failed for PID {process_id}",
-            )
-        created_value = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
-        return {
-            "processId": int(process_id),
-            "creationTime100ns": created_value,
-            "imagePath": os.path.normcase(os.path.abspath(buffer.value)),
-        }
+        return process_identity_from_handle(kernel32, handle, process_id)
     finally:
         kernel32.CloseHandle(handle)
 
@@ -266,6 +280,7 @@ def cleanup_launched_hwp(
         "rootProcessId": root_process_id,
         "ownedProcessIds": [],
         "wmCloseWindowHandles": [],
+        "gracefulWindowCloseSkipped": False,
         "terminatedProcessIds": [],
         "remainingOwnedProcessIds": [],
     }
@@ -384,50 +399,84 @@ def cleanup_launched_hwp(
             "failureCode": "EXPECTED_WINDOW_IDENTITY_REQUIRED",
         }
 
-    if window_handles_to_close:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        for handle in window_handles_to_close:
-            user32.PostMessageW(handle, WM_CLOSE, 0, 0)
-        base["wmCloseWindowHandles"] = window_handles_to_close
-
-    deadline = time.monotonic() + 2.0
-    remaining: set[int] = set()
-    while time.monotonic() < deadline:
-        snapshot = {int(item["processId"]): item for item in hwp_processes()}
-        remaining = {
-            process_id
-            for process_id, expected in expected_by_pid.items()
-            if process_id in snapshot and same_process_identity(expected, snapshot[process_id])
-        }
-        if not remaining:
-            break
-        time.sleep(0.2)
-
+    # HWND values cannot be held as stable identity objects across a close action.
+    # Do not post WM_CLOSE; pin the process object itself and recheck the complete
+    # Hwp process/window set immediately before terminating that same handle.
+    base["gracefulWindowCloseSkipped"] = bool(window_handles_to_close)
+    expected_window_signature = {
+        (int(item["windowHandle"]), int(item["processId"]), str(item.get("title", "")))
+        for item in owned_windows
+    }
+    remaining = set(active_owned)
     terminated: list[int] = []
     if remaining:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
+        configure_process_identity_api(kernel32)
         kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         kernel32.TerminateProcess.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
+        pinned_handles: dict[int, object] = {}
+        verified_handles: dict[int, object] = {}
+        action_failure: str | None = None
         for process_id in sorted(remaining, reverse=True):
-            try:
-                current = process_identity(process_id)
-            except OSError:
-                continue
-            if not same_process_identity(expected_by_pid[process_id], current):
-                continue
-            handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, process_id)
-            if not handle:
-                continue
-            try:
-                if kernel32.TerminateProcess(handle, 1):
-                    terminated.append(process_id)
-            finally:
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                False,
+                process_id,
+            )
+            if handle:
+                pinned_handles[process_id] = handle
+        try:
+            for process_id, handle in pinned_handles.items():
+                try:
+                    current = process_identity_from_handle(kernel32, handle, process_id)
+                except OSError:
+                    continue
+                if same_process_identity(expected_by_pid[process_id], current):
+                    verified_handles[process_id] = handle
+
+            action_processes = hwp_processes()
+            action_by_pid = {int(item["processId"]): item for item in action_processes}
+            if sorted(set(action_by_pid) - set(expected_by_pid)):
+                action_failure = "AMBIGUOUS_HWP_PROCESS_SET_BEFORE_TERMINATE"
+            elif any(
+                process_id in action_by_pid
+                and not same_process_identity(expected, action_by_pid[process_id])
+                for process_id, expected in expected_by_pid.items()
+            ):
+                action_failure = "PROCESS_IDENTITY_MISMATCH_BEFORE_TERMINATE"
+
+            action_windows = [
+                item
+                for item in visible_windows()
+                if int(item["processId"]) in set(expected_by_pid)
+            ]
+            action_window_signature = {
+                (
+                    int(item["windowHandle"]),
+                    int(item["processId"]),
+                    str(item.get("title", "")),
+                )
+                for item in action_windows
+            }
+            if action_window_signature != expected_window_signature:
+                action_failure = "OWNED_HWP_WINDOWS_CHANGED_BEFORE_TERMINATE"
+
+            if action_failure is None:
+                for process_id in sorted(verified_handles, reverse=True):
+                    if kernel32.TerminateProcess(verified_handles[process_id], 1):
+                        terminated.append(process_id)
+        finally:
+            for handle in pinned_handles.values():
                 kernel32.CloseHandle(handle)
-        time.sleep(0.5)
+
+        if action_failure is not None:
+            base["actionFailureCode"] = action_failure
+        if terminated:
+            time.sleep(0.5)
 
     final_snapshot = {int(item["processId"]): item for item in hwp_processes()}
     remaining_after = {
@@ -436,12 +485,15 @@ def cleanup_launched_hwp(
         if process_id in final_snapshot
         and same_process_identity(expected, final_snapshot[process_id])
     }
-    return {
+    result = {
         **base,
         "terminatedProcessIds": terminated,
         "remainingOwnedProcessIds": sorted(remaining_after),
         "ok": not remaining_after,
     }
+    if remaining_after and base.get("actionFailureCode"):
+        result["failureCode"] = base["actionFailureCode"]
+    return result
 
 
 def file_version(path: Path) -> str:

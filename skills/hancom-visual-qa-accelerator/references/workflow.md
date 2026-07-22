@@ -109,7 +109,7 @@ A pass requires the title match, at least one page view, and at least one absolu
 
 Record a fail with `--visual-status fail`. A failed document is not receipted.
 
-After a pass, the orchestrator closes only the identity-pinned Hwp process and window it launched. PID, process creation time, executable path, and expected window handle must still match. An extra Hwp process, a reused PID, or an additional window makes cleanup fail closed without posting `WM_CLOSE` or terminating any process. It opens the next live document only when the Hwp process list is empty. If a user Hwp appears, it preserves that process, leaves remaining documents queued, releases the burst, and requires a new explicit `burst-start`.
+After a pass, the orchestrator cleans up only the identity-pinned Hwp process it launched. It never posts `WM_CLOSE`, because an HWND cannot be held as a stable identity across the action. Cleanup opens one handle with query and terminate rights, reads creation time and executable path from that handle, rechecks the complete Hwp process/window set, and terminates only that same handle. An extra Hwp process, a reused PID, or an additional/changed window fails closed without terminating any process. It opens the next live document only when the Hwp process list is empty. If a user Hwp appears, it preserves that process, leaves remaining documents queued, releases the burst, and requires a new explicit `burst-start`.
 
 ## 5. Recover an interrupted burst
 
@@ -120,7 +120,7 @@ Leases are never stolen automatically. After the configured stale interval:
   --state $state --confirm-stale --stale-after-seconds 1800
 ```
 
-Recovery normally requires both an existing stale lease and `--confirm-stale`. Lease release first records `releasePending`; if the final state write is interrupted after lease deletion, the same explicit recovery command finalizes that recorded release intent without inventing review data. Other missing-lease states still fail closed. Recovery clears partial opener, review, evidence, and receipt fields and returns interrupted documents to `GATE_PENDING`. It never terminates Hwp. Run `prepare` again, confirm no user Hwp remains, and obtain a fresh foreground approval.
+Recovery normally requires both an existing stale lease and `--confirm-stale`. Lease release first records `releasePending`; if the final state write is interrupted after lease deletion, the same explicit recovery command finalizes that recorded release intent without inventing review data. `prepare` rejects `releasePending`, a residual owner nonce, or other state/lease disagreement so this explicit recovery cannot be bypassed. Other missing-lease states still fail closed. Recovery clears partial opener, review, evidence, and receipt fields and returns interrupted documents to `GATE_PENDING`. It never terminates Hwp. Run `prepare` again, confirm no user Hwp remains, and obtain a fresh foreground approval.
 
 ## 6. State and audit files
 
