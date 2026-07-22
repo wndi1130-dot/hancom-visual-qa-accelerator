@@ -1,0 +1,546 @@
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import timedelta
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+
+SCRIPT_DIR = Path(__file__).resolve().parents[1] / "skills" / "hancom-visual-qa-accelerator" / "scripts"
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import hancom_qa_orchestrator as orchestrator  # noqa: E402
+import prepare_visual_qa_queue as queue_v1  # noqa: E402
+import start_hancom_visual_qa as opener_v1  # noqa: E402
+import visual_qa_receipts as receipts_v1  # noqa: E402
+
+
+class OrchestratorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.document = self.root / "document.hwpx"
+        self.document.write_bytes(b"stable-hwpx")
+        self.plan = self.root / "document.plan.json"
+        self.plan.write_text(json.dumps({"title": "test"}), encoding="utf-8")
+        self.manifest = self.root / "jobs.json"
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "hancom.visual_qa_jobs.v1",
+                    "documents": [
+                        {
+                            "label": "safe-label",
+                            "path": self.document.name,
+                            "planPath": self.plan.name,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.state_path = self.root / "batch-state.json"
+        self.receipts = self.root / "receipts.json"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _enqueue(self, **kwargs):
+        return orchestrator.enqueue(self.manifest, self.state_path, **kwargs)
+
+    def _add_second_document(self) -> tuple[Path, Path]:
+        second_document = self.root / "second.hwpx"
+        second_document.write_bytes(b"stable-hwpx-second")
+        second_plan = self.root / "second.plan.json"
+        second_plan.write_text(json.dumps({"title": "second"}), encoding="utf-8")
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["documents"].append(
+            {
+                "label": "second-label",
+                "path": second_document.name,
+                "planPath": second_plan.name,
+            }
+        )
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        return second_document, second_plan
+
+    def _write_lease(self, state: dict, *, owner: str = "owner", stale: bool = False) -> None:
+        heartbeat = "2020-01-01T00:00:00+00:00" if stale else orchestrator.utc_now()
+        orchestrator.atomic_write_json(
+            orchestrator.burst_lock_path(self.state_path),
+            {
+                "ownerNonce": owner,
+                "batchNonce": state["batchNonce"],
+                "heartbeatAt": heartbeat,
+                "createdAt": heartbeat,
+                "lastCommand": "test",
+                "pid": os.getpid(),
+            },
+        )
+
+    def _queue_report(self, state: dict, *, environment: str | None = None, inherited: bool = False):
+        document = state["documents"][0]
+        gate = {
+            "label": document["label"],
+            "path": document["path"],
+            "expectedWindowTitlePrefix": self.document.name,
+            "file": {"sha256": document["documentSha256"]},
+            "planValidation": {"sha256": document["planSha256"]},
+            "eligibleForVisualQa": True,
+            "failureCodes": [],
+            "visualStatus": "inherited_pass" if inherited else "pending",
+            "receiptKey": orchestrator.canonical_json_sha256(
+                {
+                    "fileSha256": document["documentSha256"],
+                    "planSha256": document["planSha256"],
+                    "pythonHwpxVersion": "2.24.0",
+                    "gateScriptSha256": "A" * 64,
+                    "environmentFingerprint": environment or "not-supplied",
+                    "reviewScope": state["reviewScope"],
+                }
+            ),
+            "receiptKeyFields": {
+                "fileSha256": document["documentSha256"],
+                "planSha256": document["planSha256"],
+                "pythonHwpxVersion": "2.24.0",
+                "gateScriptSha256": "A" * 64,
+                "environmentFingerprint": environment or "not-supplied",
+                "reviewScope": state["reviewScope"],
+            },
+            "receiptEvaluation": {"status": "miss", "reason": "NO_MATCHING_RECEIPT"},
+        }
+        if inherited:
+            gate["receipt"] = {"receiptId": "receipt-1"}
+        return {
+            "schemaVersion": "hancom.visual_qa_queue.v1",
+            "generatedAt": "2026-07-22T00:00:00+00:00",
+            "pythonHwpxVersion": "2.24.0",
+            "gateScriptSha256": "A" * 64,
+            "environmentFingerprint": environment or "not-supplied",
+            "summary": {"cached": 1 if inherited else 0},
+            "documents": [gate],
+        }
+
+    def test_enqueue_idempotent_and_key_conflict(self) -> None:
+        first = self._enqueue()
+        second = self._enqueue()
+        self.assertEqual(first["batchId"], second["batchId"])
+        with self.assertRaises(orchestrator.OrchestratorError):
+            self._enqueue(submission=True)
+
+    def test_prepare_rejects_manifest_document_and_plan_tocou(self) -> None:
+        self._enqueue()
+        self.manifest.write_text(self.manifest.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "MANIFEST_TOCTOU"):
+            orchestrator.prepare(self.state_path)
+
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "hancom.visual_qa_jobs.v1",
+                    "documents": [{"path": self.document.name, "planPath": self.plan.name}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.state_path.unlink()
+        self._enqueue()
+        self.document.write_bytes(b"changed")
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "DOCUMENT_TOCTOU"):
+            orchestrator.prepare(self.state_path)
+
+    def test_prepare_rejects_plan_tocou(self) -> None:
+        self._enqueue()
+        self.plan.write_text(json.dumps({"title": "changed"}), encoding="utf-8")
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "PLAN_TOCTOU"):
+            orchestrator.prepare(self.state_path)
+
+    def test_prepare_rejects_parallel_state_lock(self) -> None:
+        self._enqueue()
+        lock = orchestrator.state_lock_path(self.state_path)
+        lock.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "STATE_LOCK_EXISTS"):
+            orchestrator.prepare(self.state_path)
+
+    def test_prepare_cannot_bypass_explicit_recover(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["documents"][0]["state"] = "RECOVERY_REQUIRED"
+        state["status"] = "RECOVERY_REQUIRED"
+        state["burst"]["ownerNonce"] = "owner"
+        state["burst"]["batchNonce"] = state["batchNonce"]
+        orchestrator.atomic_write_json(self.state_path, state)
+        self._write_lease(state)
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "RECOVER_REQUIRED"):
+            orchestrator.prepare(self.state_path)
+
+    def test_phase_a_candidate_is_not_cache_hit(self) -> None:
+        state = orchestrator.load_state(self.state_path) if self.state_path.exists() else None
+        candidate_fields = {
+            "fileSha256": orchestrator.file_sha256(self.document),
+            "planSha256": orchestrator.canonical_json_sha256({"title": "test"}),
+            "pythonHwpxVersion": "2.24.0",
+            "gateScriptSha256": "A" * 64,
+            "environmentFingerprint": "B" * 64,
+            "reviewScope": orchestrator.DEFAULT_REVIEW_SCOPE,
+        }
+        self.receipts.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": orchestrator.RECEIPT_SCHEMA,
+                    "receipts": [
+                        {
+                            "receiptId": "candidate-1",
+                            "key": orchestrator.canonical_json_sha256(candidate_fields),
+                            "keyFields": candidate_fields,
+                            "visualStatus": "pass",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._enqueue(receipt_store=self.receipts, allow_receipt_inheritance=True)
+        state = orchestrator.load_state(self.state_path)
+        queue = self._queue_report(state)
+        with patch.object(orchestrator, "_run_queue", return_value=queue):
+            orchestrator.prepare(self.state_path)
+        state = orchestrator.load_state(self.state_path)
+        self.assertEqual(state["documents"][0]["state"], "CACHE_CANDIDATE")
+        self.assertEqual(state["documents"][0]["cacheCandidate"]["status"], "candidate")
+
+    def test_submission_forces_zero_cached(self) -> None:
+        self._enqueue(submission=True, receipt_store=self.receipts)
+        state = orchestrator.load_state(self.state_path)
+        state["status"] = "VISUAL_QUEUED"
+        state["documents"][0]["state"] = "VISUAL_QUEUED"
+        orchestrator.atomic_write_json(self.state_path, state)
+        queue = self._queue_report(state, environment="C" * 64, inherited=True)
+        queue["summary"]["cached"] = 1
+        with patch.object(orchestrator, "_run_queue", return_value=queue), patch.object(
+            orchestrator, "_environment_fingerprint", return_value={"ok": True, "fingerprint": "C" * 64}
+        ):
+            with self.assertRaisesRegex(orchestrator.OrchestratorError, "SUBMISSION_CACHE_NONZERO"):
+                orchestrator.burst_start(self.state_path)
+        self.assertEqual(orchestrator.load_state(self.state_path)["status"], "RECOVERY_REQUIRED")
+
+    def test_submission_rejects_per_document_inheritance_even_when_summary_is_zero(self) -> None:
+        self._enqueue(submission=True, receipt_store=self.receipts)
+        state = orchestrator.load_state(self.state_path)
+        state["status"] = "VISUAL_QUEUED"
+        state["documents"][0]["state"] = "VISUAL_QUEUED"
+        orchestrator.atomic_write_json(self.state_path, state)
+        queue = self._queue_report(state, environment="C" * 64, inherited=True)
+        queue["summary"]["cached"] = 0
+        with patch.object(orchestrator, "_run_queue", return_value=queue), patch.object(
+            orchestrator, "_environment_fingerprint", return_value={"ok": True, "fingerprint": "C" * 64}
+        ):
+            with self.assertRaisesRegex(orchestrator.OrchestratorError, "SUBMISSION_CACHE_NONZERO"):
+                orchestrator.burst_start(self.state_path)
+        self.assertEqual(orchestrator.load_state(self.state_path)["status"], "RECOVERY_REQUIRED")
+
+    def test_review_draft_observations_start_null(self) -> None:
+        state = self._enqueue()
+        draft = orchestrator.build_review_draft(
+            orchestrator.load_state(self.state_path)["documents"][0], "D" * 64, "document.hwpx"
+        )
+        self.assertIsNone(draft["visualStatus"])
+        self.assertIsNone(draft["windowTitleMatched"])
+        self.assertEqual(draft["pageViewsChecked"], [])
+        self.assertEqual(draft["evidencePaths"], [])
+
+    def test_pass_requires_title_page_and_evidence(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["burst"]["ownerNonce"] = "owner"
+        state["burst"]["batchNonce"] = state["batchNonce"]
+        state["burst"]["currentDocument"] = state["documents"][0]["path"]
+        state["documents"][0]["state"] = "REVIEW_PENDING"
+        state["documents"][0]["reviewDraft"] = orchestrator.build_review_draft(
+            state["documents"][0], "E" * 64, "document.hwpx"
+        )
+        orchestrator.atomic_write_json(self.state_path, state)
+        lease = {
+            "ownerNonce": "owner",
+            "batchNonce": state["batchNonce"],
+            "heartbeatAt": orchestrator.utc_now(),
+            "createdAt": orchestrator.utc_now(),
+            "lastCommand": "test",
+            "pid": os.getpid(),
+        }
+        orchestrator.atomic_write_json(orchestrator.burst_lock_path(self.state_path), lease)
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "PASS_REVIEW_REQUIRES_PAGE_VIEW"):
+            orchestrator.burst_review(self.state_path, "owner", "pass", window_title_matched=True)
+
+    def test_atomic_write_failure_keeps_previous_state(self) -> None:
+        self.state_path.write_text('{"old": true}\n', encoding="utf-8")
+        with patch.object(orchestrator.os, "replace", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                orchestrator.atomic_write_json(self.state_path, {"new": True})
+        self.assertEqual(json.loads(self.state_path.read_text(encoding="utf-8"))["old"], True)
+
+    def test_recover_resets_partial_review_without_cleaning_any_pid(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        document = state["documents"][0]
+        document["state"] = "REVIEW_PENDING"
+        document["gateResult"] = {"ok": True}
+        document["openerResult"] = {"launchProcessId": 321}
+        document["reviewDraft"] = {
+            **orchestrator.build_review_draft(document, "D" * 64, "document.hwpx"),
+            "visualStatus": "pass",
+            "evidencePaths": [str(self.root / "partial.png")],
+        }
+        document["receiptId"] = "partial"
+        state["status"] = "RECOVERY_REQUIRED"
+        state["burst"]["ownerNonce"] = "owner"
+        state["burst"]["batchNonce"] = state["batchNonce"]
+        state["burst"]["currentDocument"] = document["path"]
+        state["burst"]["ownedRootProcessId"] = 321
+        orchestrator.atomic_write_json(self.state_path, state)
+        self._write_lease(state, stale=True)
+
+        with patch.object(orchestrator, "_cleanup_owned") as cleanup:
+            result = orchestrator.recover(
+                self.state_path,
+                confirm_stale=True,
+                stale_after_seconds=1,
+            )
+        recovered = orchestrator.load_state(self.state_path)
+        recovered_document = recovered["documents"][0]
+        self.assertEqual(result["resetDocuments"], 1)
+        self.assertEqual(recovered_document["state"], "GATE_PENDING")
+        self.assertIsNone(recovered_document["gateResult"])
+        self.assertIsNone(recovered_document["openerResult"])
+        self.assertIsNone(recovered_document["reviewDraft"])
+        self.assertIsNone(recovered_document["receiptId"])
+        self.assertFalse(orchestrator.burst_lock_path(self.state_path).exists())
+        cleanup.assert_not_called()
+
+    def test_stale_lease_is_not_stolen_by_burst_start(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["status"] = "VISUAL_QUEUED"
+        state["documents"][0]["state"] = "VISUAL_QUEUED"
+        orchestrator.atomic_write_json(self.state_path, state)
+        lease = {
+            "ownerNonce": "old",
+            "batchNonce": state["batchNonce"],
+            "heartbeatAt": "2020-01-01T00:00:00+00:00",
+            "createdAt": "2020-01-01T00:00:00+00:00",
+            "lastCommand": "old",
+            "pid": 1,
+        }
+        orchestrator.atomic_write_json(orchestrator.burst_lock_path(self.state_path), lease)
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "BURST_LEASE_EXISTS"):
+            orchestrator.burst_start(self.state_path)
+        self.assertTrue(orchestrator.burst_lock_path(self.state_path).exists())
+
+    def test_label_is_data_and_never_in_command(self) -> None:
+        malicious = "x; --submission $(touch pwned)"
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "hancom.visual_qa_jobs.v1",
+                    "documents": [
+                        {"label": malicious, "path": self.document.name, "planPath": self.plan.name}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        with patch.object(orchestrator, "_run_command") as run_command:
+            run_command.return_value = CompletedProcess([], 0, stdout="", stderr="")
+            with self.assertRaises(orchestrator.OrchestratorError):
+                orchestrator._run_queue(state, self.state_path, None)
+            command = run_command.call_args.args[0]
+            self.assertNotIn(malicious, command)
+            self.assertTrue(all("$(" not in item for item in command))
+
+    def test_evidence_tamper_never_commits_receipt_store(self) -> None:
+        self._enqueue(receipt_store=self.receipts)
+        state = orchestrator.load_state(self.state_path)
+        queue = self._queue_report(state, environment="F" * 64)
+        orchestrator.atomic_write_json(orchestrator._queue_path(state, self.state_path), queue)
+        document = state["documents"][0]
+        document["gateResult"] = queue["documents"][0]
+        evidence = self.root / "evidence.png"
+        evidence.write_bytes(b"observed-image")
+        review = orchestrator.build_review_draft(document, "F" * 64, "document.hwpx")
+        review.update(
+            {
+                "visualStatus": "pass",
+                "windowTitleMatched": True,
+                "pageViewsChecked": ["1"],
+                "evidencePaths": [str(evidence.resolve())],
+                "evidenceSha256": {
+                    str(evidence.resolve()): orchestrator.file_sha256(evidence)
+                },
+            }
+        )
+
+        def fake_record(arguments):
+            args = list(arguments)
+            staged_store = Path(args[args.index("--store") + 1])
+            completed = Path(args[args.index("--completed-output") + 1])
+            gate = document["gateResult"]
+            orchestrator.atomic_write_json(
+                staged_store,
+                {
+                    "schemaVersion": orchestrator.RECEIPT_SCHEMA,
+                    "receipts": [
+                        {
+                            "receiptId": "tampered",
+                            "key": gate["receiptKey"],
+                            "keyFields": gate["receiptKeyFields"],
+                            "label": document["label"],
+                            "path": document["path"],
+                            "visualStatus": "pass",
+                            "evidencePaths": [str(evidence.resolve())],
+                            "evidenceSha256": {str(evidence.resolve()): "0" * 64},
+                        }
+                    ],
+                },
+            )
+            orchestrator.atomic_write_json(completed, queue)
+            return CompletedProcess(args, 0, stdout='{"ok": true}\n', stderr="")
+
+        with patch.object(orchestrator, "_run_command", side_effect=fake_record):
+            with self.assertRaisesRegex(orchestrator.OrchestratorError, "EVIDENCE_HASH_MISMATCH"):
+                orchestrator._recorder(state, self.state_path, document, review)
+        self.assertFalse(self.receipts.exists())
+
+    def test_user_hwp_appearance_pauses_without_cleaning_non_owned_pid(self) -> None:
+        self._add_second_document()
+        self._enqueue(receipt_store=self.receipts)
+        state = orchestrator.load_state(self.state_path)
+        current = state["documents"][0]
+        pending = state["documents"][1]
+        current["state"] = "REVIEW_PENDING"
+        pending["state"] = "VISUAL_QUEUED"
+        current["reviewDraft"] = orchestrator.build_review_draft(
+            current, "E" * 64, "document.hwpx"
+        )
+        state["burst"].update(
+            {
+                "ownerNonce": "owner",
+                "batchNonce": state["batchNonce"],
+                "environmentFingerprint": "E" * 64,
+                "currentDocument": current["path"],
+                "ownedRootProcessId": 321,
+            }
+        )
+        orchestrator.atomic_write_json(self.state_path, state)
+        self._write_lease(state)
+        evidence = self.root / "final.png"
+        evidence.write_bytes(b"final-image")
+
+        with patch.object(orchestrator, "_recorder", return_value={"ok": True}), patch.object(
+            orchestrator, "_receipt_id_for_document", return_value="receipt-1"
+        ), patch.object(
+            orchestrator, "_cleanup_owned", return_value={"ok": True}
+        ) as cleanup, patch.object(
+            orchestrator,
+            "_hwp_process_snapshot",
+            return_value=[{"processId": 999, "parentProcessId": 1, "exeName": "Hwp.exe"}],
+        ), patch.object(orchestrator, "_open_next_live") as open_next:
+            result = orchestrator.burst_review(
+                self.state_path,
+                "owner",
+                "pass",
+                window_title_matched=True,
+                page_views=["1"],
+                evidence_paths=[str(evidence.resolve())],
+            )
+        after = orchestrator.load_state(self.state_path)
+        self.assertEqual(result["status"], "VISUAL_QUEUED")
+        self.assertEqual(after["documents"][0]["state"], "DONE_LIVE")
+        self.assertEqual(after["documents"][1]["state"], "VISUAL_QUEUED")
+        self.assertIn("EXISTING_HWP_PROCESS", after["documents"][1]["errors"])
+        self.assertFalse(orchestrator.burst_lock_path(self.state_path).exists())
+        cleanup.assert_called_once_with(321)
+        open_next.assert_not_called()
+
+    def test_public_source_has_no_private_path_or_secret_markers(self) -> None:
+        repository = Path(__file__).resolve().parents[1]
+        candidates = [repository / "README.md", repository / "SECURITY.md"]
+        candidates.extend(
+            path
+            for path in (repository / "skills").rglob("*")
+            if path.is_file() and path.suffix.lower() in {".md", ".py", ".yaml", ".yml", ".json"}
+        )
+        banned = (
+            "C:" + "\\Users\\",
+            "ghp_",
+            "github_pat_",
+            "BEGIN " + "PRIVATE KEY",
+        )
+        violations = []
+        for path in candidates:
+            text = path.read_text(encoding="utf-8")
+            for marker in banned:
+                if marker in text:
+                    violations.append(f"{path.relative_to(repository)}:{marker}")
+        self.assertEqual(violations, [])
+
+    def test_v1_fail_closed_matrix_remains_intact(self) -> None:
+        missing = queue_v1.Job(label="missing", path=self.root / "missing.hwpx")
+        queue_result = queue_v1.validate_job(missing, require_plan=True)
+        self.assertFalse(queue_result["eligibleForVisualQa"])
+        self.assertIn("PLAN_REQUIRED", queue_result["failureCodes"])
+        self.assertIn("FILE_NOT_FOUND", queue_result["failureCodes"])
+
+        args = argparse.Namespace(
+            document=self.document,
+            expected_sha256="0" * 64,
+            expected_environment_fingerprint="A" * 64,
+            hwp_exe=self.root / "Hwp.exe",
+            timeout_seconds=0.1,
+        )
+        stdout = io.StringIO()
+        with patch.object(opener_v1.os, "name", "nt"), patch.object(
+            opener_v1, "resolve_hwp", return_value=args.hwp_exe
+        ), patch.object(opener_v1.subprocess, "Popen") as popen, redirect_stdout(stdout):
+            exit_code = opener_v1.command_open(args)
+        opener_result = json.loads(stdout.getvalue().strip().splitlines()[-1])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(opener_result["failureCode"], "PRELAUNCH_SHA_MISMATCH")
+        popen.assert_not_called()
+
+        evidence = self.root / "old-evidence.png"
+        evidence.write_bytes(b"changed-evidence")
+        reviewed_at = receipts_v1.utc_now()
+        receipt_result = receipts_v1.select_inheritable_receipt(
+            {
+                "schemaVersion": receipts_v1.RECEIPT_SCHEMA,
+                "receipts": [
+                    {
+                        "receiptId": "old",
+                        "key": "K",
+                        "visualStatus": "pass",
+                        "reviewedAt": receipts_v1.isoformat(reviewed_at),
+                        "expiresAt": receipts_v1.isoformat(reviewed_at + timedelta(days=1)),
+                        "evidencePaths": [str(evidence)],
+                        "evidenceSha256": {str(evidence): "0" * 64},
+                    }
+                ],
+            },
+            "K",
+            now=reviewed_at,
+        )
+        self.assertEqual(receipt_result["status"], "miss")
+        self.assertEqual(receipt_result["reason"], "EVIDENCE_HASH_MISMATCH")
+
+
+if __name__ == "__main__":
+    unittest.main()

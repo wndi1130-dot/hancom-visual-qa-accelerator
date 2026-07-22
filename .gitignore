@@ -11,3 +11,14 @@ queue.json
 review.json
 .venv/
 venv/
+
+# Local visual-QA runtime state and evidence
+*.burst.lock
+*.journal.jsonl
+*.queue.json
+*.completed-queue.json
+*.receipts.json
+*.review.json
+batch-state*.json
+evidence/
+screenshots/

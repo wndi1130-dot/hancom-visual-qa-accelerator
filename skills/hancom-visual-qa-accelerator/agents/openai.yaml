@@ -1,4 +1,4 @@
 interface:
   display_name: "Hancom Visual QA Accelerator"
-  short_description: "한컴 HWPX 검수 가속 | Faster Hancom HWPX QA"
-  default_prompt: "Use $hancom-visual-qa-accelerator to batch-gate HWPX files, open only eligible documents directly in Hancom, and record reusable visual-QA receipts."
+  short_description: "한컴 HWPX 배치 준비·1회 승인·최종 시각검수"
+  default_prompt: "Use $hancom-visual-qa-accelerator to prepare an HWPX QA batch in the background, request one foreground approval, and finish evidence-bound Hancom reviews."

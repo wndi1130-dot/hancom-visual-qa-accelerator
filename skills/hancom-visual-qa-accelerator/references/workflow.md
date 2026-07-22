@@ -3,30 +3,24 @@
 ## Preconditions
 
 - Windows with Hancom `Hwp.exe` installed.
-- Python environment containing `python-hwpx==2.24.0`.
-- The companion HWPX/Hancom skill supplies document creation, supported editing, and GUI control.
-- Work on copies. Do not mutate the source after queue generation.
+- Python containing exactly `python-hwpx==2.24.0`.
+- A companion HWPX/Hancom skill owns document creation and the final visual judgment.
+- Work on copies. Do not mutate a manifest, document, plan, or evidence file after its hash is pinned.
 
 Set examples for the current shell:
 
 ```powershell
 $python = '<python-hwpx-2.24.0-python.exe>'
 $skill = '<hancom-visual-qa-accelerator-folder>'
+$orchestrator = "$skill\scripts\hancom_qa_orchestrator.py"
+$state = '<batch-state.json>'
 ```
 
-## 1. Environment fingerprint
+The normal v1.1 path is `enqueue → prepare → one approved burst-start → burst-review`. The three v1.0 scripts remain fixed fail-closed components called by the orchestrator.
 
-```powershell
-& $python -X utf8 "$skill\scripts\start_hancom_visual_qa.py" environment
-```
+## 1. Create the manifest
 
-Retain the emitted `environmentFingerprint`. It covers OS, Hwp executable/version/hash, DPI, default printer, and installed-font fingerprint.
-If Hancom is installed elsewhere, add `--hwp-exe '<absolute Hwp.exe>'` to both `environment` and `open`.
-Run `environment` and `open` through the same host, sandbox, elevation, and permission boundary. A restricted process may be unable to read DPI or printer state and therefore produce a different fingerprint. On mismatch, do not copy a value manually into the old queue; rerun `environment` at the actual GUI boundary and rebuild the queue.
-
-## 2. Build the non-GUI queue
-
-The manifest is not an authoring plan. It is a list of files plus an embedded authoring plan or `planPath` for each file:
+The manifest is a job list, not an authoring plan. Every document carries either an embedded authoring plan or `planPath`:
 
 ```json
 {
@@ -41,72 +35,115 @@ The manifest is not an authoring plan. It is a list of files plus an embedded au
 }
 ```
 
-```powershell
-& $python -X utf8 "$skill\scripts\prepare_visual_qa_queue.py" `
-  --manifest '<jobs.json>' --require-plan --output '<queue.json>' `
-  --environment-fingerprint '<fingerprint>'
-```
+Only `label`, `path`, `plan`, and `planPath` are accepted. Labels are inert output data and never become commands or script paths.
 
-Continue only when `ok=true`, `rejected=0`, and the item is in `visualQueue`. The gate requires plan validation, layout lint, and editor-open safety all to pass.
+## 2. Enqueue and prepare without GUI
 
-## 3. Open only eligible documents
-
-Direct-open is allowed only when no `Hwp` process exists:
+For submission or final-delivery work:
 
 ```powershell
-& $python -X utf8 "$skill\scripts\start_hancom_visual_qa.py" open `
-  --document '<absolute.hwpx>' --expected-sha256 '<queue sha256>' `
-  --expected-environment-fingerprint '<queue environmentFingerprint>'
+& $python -X utf8 $orchestrator enqueue `
+  --manifest '<jobs.json>' --state $state --submission
+& $python -X utf8 $orchestrator prepare --state $state
+& $python -X utf8 $orchestrator status --state $state
 ```
 
-Confirm the expected filename title. Use accessibility text first with 200/400/800 ms bounded backoff. A warning requires an owned modal plus an exact phrase such as `손상되었거나 변조된 파일` or `한글을 이용하여 위 파일에 접근하려는 시도`. The ribbon word `보안` is not a warning.
+For reusable non-submission work, add `--receipt-store '<receipts.json>' --allow-receipt-inheritance` to `enqueue`. Background `prepare` may identify a structural `CACHE_CANDIDATE`, but it cannot finalize a cache hit because the GUI-bound environment fingerprint does not exist yet.
 
-Activate the exact title-matched Hwp window immediately before each final capture. A window handle can remain valid while another app is in front; reject and overwrite any evidence image containing another app.
+`prepare` pins the manifest, document, and plan hashes and runs only these gates:
 
-Inspect every changed or submission-critical page. Use zero intermediate screenshots by default and one final evidence capture per required view. If direct-open fails or Hwp is already running, preserve existing windows and use the companion Hancom skill's isolated Launcher fallback; allow at most one calibration screenshot for that session.
+- `validate_document_plan().ok`
+- `lint_layout().ok`
+- `validate_editor_open_safety().ok`
 
-## 4. Record a live pass
+Continue only when every required document is `VISUAL_QUEUED` or `CACHE_CANDIDATE`. Stop on `GATED_REJECT`. The expected OPC manifest-fallback warning is normal.
 
-Review file:
+## 3. Approve one foreground burst
 
-```json
-{
-  "schemaVersion": "hancom.visual_qa_review.v1",
-  "documents": [
-    {
-      "label": "notice-01",
-      "path": "C:\\absolute\\output.hwpx",
-      "visualStatus": "pass",
-      "windowTitleMatched": true,
-      "environmentFingerprint": "<open environmentFingerprint>",
-      "pageViewsChecked": ["pages 1-2"],
-      "evidencePaths": ["C:\\absolute\\final-page-1.png"]
-    }
-  ]
-}
+Before using any GUI tool, declare:
+
+```text
+목표: 통과한 배치 문서를 한컴에서 순서대로 열어 최종 시각검수를 완료한다.
+검증: 정확한 창 제목, 모든 필수 페이지, 소유된 경고 modal, 최종 evidence SHA로 판정한다.
+화면예산: 문서별 필수 최종 화면 1장, 중간 화면 0장.
 ```
+
+Ask the user for one explicit foreground approval. Do not run `burst-start` in a background worker, service, watcher, or hidden Hancom COM session.
 
 ```powershell
-& $python -X utf8 "$skill\scripts\visual_qa_receipts.py" record `
-  --queue '<queue.json>' --review '<review.json>' `
-  --store '<receipts.json>' --completed-output '<completed-queue.json>'
-& $python -X utf8 "$skill\scripts\visual_qa_receipts.py" validate `
-  --store '<receipts.json>' --require-evidence
+& $python -X utf8 $orchestrator burst-start --state $state
 ```
 
-Recording recomputes the file SHA, binds every evidence image by SHA-256, rejects reused image paths across documents, and writes the store atomically.
+Add `--hwp-exe '<absolute Hwp.exe>'` only when the default Office 2022 path is wrong. Save the returned `ownerNonce`.
 
-## 5. Optional reuse for unchanged non-submission work
+`burst-start`:
+
+1. creates an `O_EXCL` persistent lease;
+2. obtains the environment fingerprint through the same boundary that opens Hancom;
+3. reruns receipt evaluation with that fingerprint;
+4. enforces `cached=0` in submission mode;
+5. checks that no existing Hwp process is present;
+6. direct-opens the first SHA-pinned live document.
+
+The initial review draft may contain only label, paths, document/plan hashes, environment fingerprint, and opener window title. `visualStatus` and `windowTitleMatched` remain null; `pageViewsChecked` and `evidencePaths` remain empty until an actual review.
+
+## 4. Perform the bounded visual review
+
+Use accessibility or window-title queries before screenshots. Confirm the expected filename title, activate that exact Hwp window immediately before capture, and inspect every required page.
+
+A warning requires an owned modal plus an exact phrase such as `손상되었거나 변조된 파일` or `한글을 이용하여 위 파일에 접근하려는 시도`. The ribbon word `보안` is not a warning.
+
+Use zero intermediate screenshots by default. Capture only final evidence for the required views. Reject and overwrite evidence that contains another foreground application.
+
+Record a pass:
 
 ```powershell
-& $python -X utf8 "$skill\scripts\prepare_visual_qa_queue.py" `
-  --manifest '<jobs.json>' --output '<queue.json>' `
-  --receipt-store '<receipts.json>' --allow-receipt-inheritance `
-  --environment-fingerprint '<fingerprint>'
+& $python -X utf8 $orchestrator burst-review `
+  --state $state --owner-nonce '<ownerNonce>' `
+  --visual-status pass --window-title-matched `
+  --page-view 'pages 1-2' `
+  --evidence '<absolute final image.png>'
 ```
 
-Default TTL is 14 days. Any mismatch, expiry, or missing evidence returns the item to `visualQueue`. For final delivery or submission, use `--submission`; this forces live review and disables inheritance.
+A pass requires the title match, at least one page view, and at least one absolute PNG/JPG/JPEG/WEBP evidence path. The orchestrator stages receipt output, verifies the observed evidence SHA against the staged receipt and current file, checks the real receipt store has not changed concurrently, and only then commits it.
+
+Record a fail with `--visual-status fail`. A failed document is not receipted.
+
+After a pass, the orchestrator closes only the Hwp tree it launched. It opens the next live document only when the Hwp process list is empty. If a user Hwp appears, it preserves that process, leaves remaining documents queued, releases the burst, and requires a new explicit `burst-start`.
+
+## 5. Recover an interrupted burst
+
+Leases are never stolen automatically. After the configured stale interval:
+
+```powershell
+& $python -X utf8 $orchestrator recover `
+  --state $state --confirm-stale --stale-after-seconds 1800
+```
+
+Recovery requires both an existing stale lease and `--confirm-stale`. It clears partial opener, review, evidence, and receipt fields and returns interrupted documents to `GATE_PENDING`. It never terminates Hwp. Run `prepare` again, confirm no user Hwp remains, and obtain a fresh foreground approval.
+
+## 6. State and audit files
+
+The root state `hancom.visual_qa_batch_state.v1` is the only recovery truth. Writes use a temporary UTF-8 JSON file, `flush`, `fsync`, and `os.replace`. The adjacent journal is append-only audit data and is never replayed as state.
+
+Keep these local and out of public ZIPs:
+
+- `<state>`
+- `<state>.journal.jsonl`
+- `<state>.lock`
+- `<state>.burst.lock`
+- queue, completed-queue, receipt, review, and evidence files
+
+## 7. Lower-level v1 tools
+
+The fixed v1 scripts remain available for diagnosis or manual integration:
+
+- `prepare_visual_qa_queue.py`: batch gates and receipt evaluation.
+- `start_hancom_visual_qa.py`: environment fingerprint and direct open.
+- `visual_qa_receipts.py`: receipt recording and validation.
+
+Prefer the v1.1 orchestrator for multi-document work because it removes manual queue/review JSON editing and enforces lease/recovery boundaries.
 
 ## Portable install
 
-Copy this whole folder unchanged into the destination Codex/Claude skills directory, excluding `__pycache__` and `*.pyc`. Update the destination Hancom skill to reference this accelerator, or invoke it directly. Keep the companion environment's Python and Hwp.exe paths local; use `--hwp-exe` when the default Office 2022 path differs. Do not hard-code the source PC's username or install directory.
+Copy the whole skill folder unchanged into the destination Codex or Claude skills directory, excluding `__pycache__` and `*.pyc`. Keep Python and Hwp.exe paths local. Do not hard-code the source PC username, private documents, screenshots, receipt stores, or state files.
