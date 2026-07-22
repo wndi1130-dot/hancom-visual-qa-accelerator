@@ -569,7 +569,7 @@ class OrchestratorTests(unittest.TestCase):
         with patch.object(
             opener_v1,
             "hwp_processes",
-            side_effect=[[current], [current], []],
+            side_effect=[[current], [current], [current], []],
         ), patch.object(opener_v1, "visible_windows", return_value=windows), patch.object(
             opener_v1.ctypes,
             "WinDLL",
@@ -578,6 +578,9 @@ class OrchestratorTests(unittest.TestCase):
             opener_v1,
             "process_identity_from_handle",
             return_value=expected,
+        ), patch.object(
+            opener_v1.time,
+            "sleep",
         ):
             result = opener_v1.cleanup_launched_hwp(
                 321,

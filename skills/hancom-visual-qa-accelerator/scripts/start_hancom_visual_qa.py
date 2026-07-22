@@ -475,16 +475,23 @@ def cleanup_launched_hwp(
 
         if action_failure is not None:
             base["actionFailureCode"] = action_failure
-        if terminated:
-            time.sleep(0.5)
 
-    final_snapshot = {int(item["processId"]): item for item in hwp_processes()}
-    remaining_after = {
-        process_id
-        for process_id, expected in expected_by_pid.items()
-        if process_id in final_snapshot
-        and same_process_identity(expected, final_snapshot[process_id])
-    }
+    # TerminateProcess is asynchronous with respect to process teardown. Poll
+    # only for the same recorded identities; never reinterpret a reused PID as
+    # the owned process while waiting for the kernel object to disappear.
+    deadline = time.monotonic() + (5.0 if terminated else 0.0)
+    remaining_after: set[int] = set()
+    while True:
+        final_snapshot = {int(item["processId"]): item for item in hwp_processes()}
+        remaining_after = {
+            process_id
+            for process_id, expected in expected_by_pid.items()
+            if process_id in final_snapshot
+            and same_process_identity(expected, final_snapshot[process_id])
+        }
+        if not remaining_after or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
     result = {
         **base,
         "terminatedProcessIds": terminated,
