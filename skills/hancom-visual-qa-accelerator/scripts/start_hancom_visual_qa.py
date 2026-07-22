@@ -170,6 +170,23 @@ def same_process_identity(expected: object, actual: object) -> bool:
     )
 
 
+def merge_expected_process_identities(
+    identities: list[object],
+) -> tuple[dict[int, dict[str, Any]], int | None]:
+    """Merge identities by PID without allowing a later sample to overwrite a conflict."""
+
+    merged: dict[int, dict[str, Any]] = {}
+    for item in identities:
+        if not isinstance(item, dict) or not isinstance(item.get("processId"), int):
+            continue
+        process_id = int(item["processId"])
+        existing = merged.get(process_id)
+        if existing is not None and not same_process_identity(existing, item):
+            return merged, process_id
+        merged[process_id] = item
+    return merged, None
+
+
 def basic_hwp_processes() -> list[dict[str, Any]]:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
@@ -291,11 +308,16 @@ def cleanup_launched_hwp(
         expected_root_identity, expected_window_identity
     ):
         expected_identities.append(expected_window_identity)
-    expected_by_pid = {
-        int(item["processId"]): item
-        for item in expected_identities
-        if isinstance(item.get("processId"), int)
-    }
+    expected_by_pid, conflicting_pid = merge_expected_process_identities(
+        expected_identities
+    )
+    if conflicting_pid is not None:
+        return {
+            **base,
+            "ok": False,
+            "failureCode": "CONFLICTING_EXPECTED_PROCESS_IDENTITIES",
+            "conflictingProcessId": conflicting_pid,
+        }
     if not expected_by_pid:
         return {**base, "ok": False, "failureCode": "PROCESS_IDENTITY_REQUIRED"}
 
@@ -705,6 +727,27 @@ def command_open(args: argparse.Namespace) -> int:
         if len(matches) != 1:
             result["cleanup"] = cleanup_from_open_result(result, started)
             return fail(result, "EXPECTED_WINDOW_NOT_FOUND")
+        expected_map, conflicting_pid = merge_expected_process_identities(
+            [result.get("launchProcessIdentity"), result.get("windowProcessIdentity")]
+        )
+        if conflicting_pid is not None:
+            result["conflictingProcessId"] = conflicting_pid
+            result["cleanup"] = cleanup_from_open_result(result, started)
+            return fail(result, "CONFLICTING_EXPECTED_PROCESS_IDENTITIES")
+        window_process_id = int(result["windowProcessId"])
+        process_snapshot = {
+            int(item["processId"]): item for item in result["hwpProcessesAfter"]
+        }
+        if (
+            window_process_id not in expected_map
+            or window_process_id not in process_snapshot
+            or not same_process_identity(
+                expected_map[window_process_id],
+                process_snapshot[window_process_id],
+            )
+        ):
+            result["cleanup"] = cleanup_from_open_result(result, started)
+            return fail(result, "WINDOW_PROCESS_IDENTITY_MISMATCH")
         sha_after = sha256_file(document)
         result["shaAfter"] = sha_after
         if sha_after != sha_before:

@@ -111,6 +111,8 @@ Record a fail with `--visual-status fail`. A failed document is not receipted.
 
 After a pass, the orchestrator cleans up only the identity-pinned Hwp process it launched. It never posts `WM_CLOSE`, because an HWND cannot be held as a stable identity across the action. Cleanup opens one handle with query and terminate rights, reads creation time and executable path from that handle, rechecks the complete Hwp process/window set, and terminates only that same handle. An extra Hwp process, a reused PID, or an additional/changed window fails closed without terminating any process. It opens the next live document only when the Hwp process list is empty. If a user Hwp appears, it preserves that process, leaves remaining documents queued, releases the burst, and requires a new explicit `burst-start`.
 
+Treat the review window as read-only. Do not type, edit, or save in it: successful cleanup uses force termination of the identity-pinned process, so unsaved edits in that review window are discarded.
+
 ## 5. Recover an interrupted burst
 
 Leases are never stolen automatically. After the configured stale interval:
@@ -127,6 +129,8 @@ Recovery normally requires both an existing stale lease and `--confirm-stale`. L
 The root state `hancom.visual_qa_batch_state.v1` is the only recovery truth. Writes use a temporary UTF-8 JSON file, `flush`, `fsync`, and `os.replace`. This provides whole-file atomicity during normal operation; it does not claim power-loss durability for rename metadata. The adjacent journal is append-only audit data and is never replayed as state.
 
 The `<state>.lock` and receipt-store `.lock` files are persistent diagnostic sidecars. Active exclusion comes from an OS file lock, which the operating system releases when a process exits; an unlocked sidecar left by a crash is reusable and does not permanently block `recover`.
+
+In state schema v1, `summary.live` means documents that still require a live visual review; it is not the historical count of documents completed as `DONE_LIVE`. `summary.remaining` mirrors that pending-work count. Consumers must use per-document states to count completed live reviews.
 
 Keep these local and out of public ZIPs:
 

@@ -552,6 +552,35 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result["wmCloseWindowHandles"], [])
         self.assertEqual(result["terminatedProcessIds"], [])
 
+    def test_cleanup_refuses_conflicting_expected_identities_for_same_pid(self) -> None:
+        launch_identity = {
+            "processId": 321,
+            "creationTime100ns": 10,
+            "imagePath": r"C:\\Hwp.exe",
+        }
+        reused_window_identity = {
+            **launch_identity,
+            "creationTime100ns": 11,
+        }
+        with patch.object(opener_v1, "hwp_processes") as processes, patch.object(
+            opener_v1, "visible_windows"
+        ) as windows, patch.object(opener_v1.ctypes, "WinDLL") as win_dll:
+            result = opener_v1.cleanup_launched_hwp(
+                321,
+                expected_root_identity=launch_identity,
+                expected_window_handle=10,
+                expected_window_identity=reused_window_identity,
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["failureCode"],
+            "CONFLICTING_EXPECTED_PROCESS_IDENTITIES",
+        )
+        self.assertEqual(result["terminatedProcessIds"], [])
+        processes.assert_not_called()
+        windows.assert_not_called()
+        win_dll.assert_not_called()
+
     def test_cleanup_accepts_only_windows_captured_at_open(self) -> None:
         expected = {
             "processId": 321,
@@ -943,6 +972,74 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(exit_code, 1)
         self.assertEqual(opener_result["failureCode"], "PRELAUNCH_SHA_MISMATCH")
         popen.assert_not_called()
+
+        launch_identity = {
+            "processId": 321,
+            "creationTime100ns": 10,
+            "imagePath": r"C:\\Hwp.exe",
+        }
+        reused_identity = {**launch_identity, "creationTime100ns": 11}
+        process_snapshot = {
+            **reused_identity,
+            "parentProcessId": 1,
+            "exeName": "Hwp.exe",
+        }
+        args.expected_sha256 = opener_v1.sha256_file(self.document)
+        args.expected_environment_fingerprint = "E" * 64
+        args.timeout_seconds = 1.0
+        stdout = io.StringIO()
+        started = MagicMock(pid=321)
+        with patch.object(opener_v1.os, "name", "nt"), patch.object(
+            opener_v1, "resolve_hwp", return_value=args.hwp_exe
+        ), patch.object(
+            opener_v1,
+            "environment_evidence",
+            return_value={"fingerprint": "E" * 64, "fields": {}},
+        ), patch.object(
+            opener_v1.subprocess,
+            "Popen",
+            return_value=started,
+        ), patch.object(
+            opener_v1,
+            "process_identity",
+            side_effect=[launch_identity, reused_identity],
+        ), patch.object(
+            opener_v1,
+            "hwp_processes",
+            side_effect=[[], [process_snapshot]],
+        ), patch.object(
+            opener_v1,
+            "visible_windows",
+            return_value=[
+                {
+                    "processId": 321,
+                    "windowHandle": 10,
+                    "title": f"{self.document.name} - 한글",
+                }
+            ],
+        ), patch.object(
+            opener_v1.time,
+            "monotonic",
+            side_effect=[0.0, 0.1],
+        ), patch.object(
+            opener_v1.time,
+            "sleep",
+        ), patch.object(
+            opener_v1.ctypes,
+            "WinDLL",
+        ) as win_dll, redirect_stdout(stdout):
+            exit_code = opener_v1.command_open(args)
+        conflict_result = json.loads(stdout.getvalue().strip().splitlines()[-1])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            conflict_result["failureCode"],
+            "CONFLICTING_EXPECTED_PROCESS_IDENTITIES",
+        )
+        self.assertEqual(
+            conflict_result["cleanup"]["failureCode"],
+            "CONFLICTING_EXPECTED_PROCESS_IDENTITIES",
+        )
+        win_dll.assert_not_called()
 
         evidence = self.root / "old-evidence.png"
         evidence.write_bytes(b"changed-evidence")
