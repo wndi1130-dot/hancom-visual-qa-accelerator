@@ -154,32 +154,67 @@ def burst_lock_path(state_path: Path) -> Path:
 
 
 @contextmanager
-def exclusive_state_lock(state_path: Path, command: str) -> Iterator[None]:
-    lock = state_lock_path(state_path)
+def exclusive_file_lock(
+    lock: Path,
+    command: str,
+    *,
+    busy_code: str,
+) -> Iterator[None]:
+    """Hold a crash-released OS lock while retaining a diagnostic sidecar."""
+
+    lock.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "pid": os.getpid(),
         "createdAt": utc_now(),
         "command": command,
     }
+    descriptor = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
     try:
-        descriptor = os.open(
-            str(lock),
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            0o600,
-        )
-    except FileExistsError as exc:
-        raise OrchestratorError(f"STATE_LOCK_EXISTS: {lock}") from exc
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
+        if os.fstat(descriptor).st_size == 0:
+            os.write(descriptor, b"\0")
+            os.fsync(descriptor)
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, BlockingIOError) as exc:
+            raise OrchestratorError(f"{busy_code}: {lock}") from exc
+        locked = True
+        encoded = canonical_json(payload) + b"\n"
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        os.ftruncate(descriptor, 0)
+        os.write(descriptor, encoded)
+        os.fsync(descriptor)
         yield
     finally:
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
+        if locked:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+@contextmanager
+def exclusive_state_lock(state_path: Path, command: str) -> Iterator[None]:
+    with exclusive_file_lock(
+        state_lock_path(state_path),
+        command,
+        busy_code="STATE_LOCK_EXISTS",
+    ):
+        yield
 
 
 def _resolve_path(value: str, base: Path) -> Path:
@@ -304,6 +339,7 @@ def _empty_burst() -> dict[str, Any]:
         "queueGeneratedAt": None,
         "approvedAt": None,
         "releasedAt": None,
+        "releasePending": False,
     }
 
 
@@ -380,6 +416,7 @@ def _validate_state(state: Mapping[str, Any]) -> None:
         "submissionMode",
         "reviewScope",
         "receiptStore",
+        "allowReceiptInheritance",
         "status",
         "createdAt",
         "updatedAt",
@@ -394,6 +431,21 @@ def _validate_state(state: Mapping[str, Any]) -> None:
         raise OrchestratorError("state.documents must be a non-empty array")
     if not isinstance(state["burst"], Mapping):
         raise OrchestratorError("state.burst must be an object")
+    submission_mode = bool(state.get("submissionMode"))
+    allow_inheritance = bool(state.get("allowReceiptInheritance"))
+    if submission_mode and allow_inheritance:
+        raise OrchestratorError("SUBMISSION_RECEIPT_INHERITANCE_FORBIDDEN")
+    expected_idempotency_key = _idempotency_key(
+        str(state.get("manifestSha256")),
+        submission=submission_mode,
+        review_scope=str(state.get("reviewScope")),
+        receipt_store=str(state.get("receiptStore"))
+        if state.get("receiptStore") not in (None, "")
+        else None,
+        allow_inheritance=allow_inheritance,
+    )
+    if state.get("idempotencyKey") != expected_idempotency_key:
+        raise OrchestratorError("STATE_IDEMPOTENCY_KEY_MISMATCH")
     for index, document in enumerate(state["documents"]):
         if not isinstance(document, Mapping):
             raise OrchestratorError(f"state.documents[{index}] must be an object")
@@ -438,6 +490,17 @@ def _validate_state(state: Mapping[str, Any]) -> None:
             raise OrchestratorError(f"unsupported document state at index {index}")
         if not isinstance(document.get("errors"), list):
             raise OrchestratorError(f"state.documents[{index}].errors must be an array")
+        if submission_mode:
+            cache_candidate = document.get("cacheCandidate")
+            receipt_evaluation = document.get("receiptEvaluation")
+            if document.get("state") == "DONE_CACHED" or (
+                isinstance(cache_candidate, Mapping)
+                and cache_candidate.get("status") == "hit"
+            ) or (
+                isinstance(receipt_evaluation, Mapping)
+                and receipt_evaluation.get("status") in {"hit", "inherited_pass"}
+            ):
+                raise OrchestratorError("SUBMISSION_CACHE_NONZERO")
 
 
 def load_state(state_path: Path) -> dict[str, Any]:
@@ -700,6 +763,10 @@ def _apply_queue_report(
         )
         if raw_plan_sha and str(raw_plan_sha).upper() != str(document["planSha256"]).upper():
             raise OrchestratorError(f"QUEUE_PLAN_SHA_MISMATCH: {document['label']}")
+        if not raw_plan_sha:
+            raise OrchestratorError(f"QUEUE_PLAN_SHA_MISSING: {document['label']}")
+        if document.get("state") in TERMINAL_STATES:
+            continue
 
         document["gateResult"] = dict(raw)
         document["receiptEvaluation"] = raw.get("receiptEvaluation")
@@ -829,6 +896,27 @@ def _release_lease(state_path: Path, state: Mapping[str, Any], owner_nonce: str)
         raise OrchestratorError("BURST_LEASE_MISSING_DURING_RELEASE") from exc
 
 
+def _commit_lease_release(
+    state_path: Path,
+    state: dict[str, Any],
+    owner_nonce: str,
+    command: str,
+) -> None:
+    """Make lease deletion recoverable across either adjacent state write."""
+
+    state["burst"]["lastCommand"] = command
+    state["burst"]["releasePending"] = True
+    state["burst"]["releasedAt"] = None
+    _touch_state(state)
+    atomic_write_json(state_path, state)
+    _release_lease(state_path, state, owner_nonce)
+    state["burst"]["ownerNonce"] = None
+    state["burst"]["releasedAt"] = utc_now()
+    state["burst"]["releasePending"] = False
+    _touch_state(state)
+    atomic_write_json(state_path, state)
+
+
 def _environment_fingerprint(hwp_exe: Path | None) -> dict[str, Any]:
     args = _command(OPENER_SCRIPT, "environment")
     if hwp_exe is not None:
@@ -926,7 +1014,26 @@ def _validate_evidence_paths(paths: Sequence[str]) -> dict[str, str]:
     return hashes
 
 
+def receipt_store_lock_path(receipt_store: Path) -> Path:
+    return receipt_store.with_name(f"{receipt_store.name}.lock")
+
+
 def _recorder(
+    state: Mapping[str, Any],
+    state_path: Path,
+    document: Mapping[str, Any],
+    review: Mapping[str, Any],
+) -> dict[str, Any]:
+    receipt_store = _receipt_store_path(state, state_path)
+    with exclusive_file_lock(
+        receipt_store_lock_path(receipt_store),
+        "receipt-store",
+        busy_code="RECEIPT_STORE_LOCK_EXISTS",
+    ):
+        return _recorder_locked(state, state_path, document, review)
+
+
+def _recorder_locked(
     state: Mapping[str, Any],
     state_path: Path,
     document: Mapping[str, Any],
@@ -1002,6 +1109,7 @@ def _recorder(
             if not evidence_path.is_file() or file_sha256(evidence_path) != expected:
                 raise OrchestratorError("EVIDENCE_HASH_MISMATCH")
 
+        _assert_pinned_inputs(state)
         store_now = file_sha256(receipt_store) if receipt_store.is_file() else None
         completed_now = file_sha256(completed_path) if completed_path.is_file() else None
         if store_now != store_before:
@@ -1033,13 +1141,22 @@ def _receipt_id_for_document(state_path: Path, state: Mapping[str, Any], documen
     raise OrchestratorError("RECEIPT_ID_NOT_FOUND")
 
 
-def _cleanup_owned(root_process_id: object) -> dict[str, Any]:
+def _cleanup_owned(opener_result: object) -> dict[str, Any]:
+    if not isinstance(opener_result, Mapping):
+        return {"ok": True, "skipped": True, "reason": "NO_OWNED_ROOT_PID"}
+    root_process_id = opener_result.get("launchProcessId")
     if root_process_id in (None, ""):
         return {"ok": True, "skipped": True, "reason": "NO_OWNED_ROOT_PID"}
     try:
         from start_hancom_visual_qa import cleanup_launched_hwp
 
-        result = cleanup_launched_hwp(int(root_process_id))
+        result = cleanup_launched_hwp(
+            int(root_process_id),
+            expected_root_identity=opener_result.get("launchProcessIdentity"),
+            expected_window_handle=opener_result.get("windowHandle"),
+            expected_window_identity=opener_result.get("windowProcessIdentity"),
+            expected_windows=opener_result.get("hwpWindowsAfter"),
+        )
     except (AttributeError, OSError, ValueError, ImportError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     if not isinstance(result, Mapping):
@@ -1246,6 +1363,7 @@ def burst_start(state_path: Path, hwp_exe: Path | None = None) -> dict[str, Any]
                 "hwpExe": str(executable) if executable else None,
                 "approvedAt": now,
                 "releasedAt": None,
+                "releasePending": False,
                 "currentDocument": None,
                 "ownedRootProcessId": None,
             }
@@ -1284,11 +1402,12 @@ def burst_start(state_path: Path, hwp_exe: Path | None = None) -> dict[str, Any]
 
             next_document = _next_live_document(state)
             if next_document is None:
-                _release_lease(target, state, owner_nonce)
-                state["burst"]["ownerNonce"] = None
-                state["burst"]["releasedAt"] = utc_now()
-                _touch_state(state)
-                atomic_write_json(target, state)
+                _commit_lease_release(
+                    target,
+                    state,
+                    owner_nonce,
+                    "burst-complete-releasing",
+                )
                 append_journal(target, "burst-complete", summary=state["summary"])
             else:
                 _open_next_live(state, target, owner_nonce, executable, next_document)
@@ -1330,6 +1449,7 @@ def burst_review(
     with exclusive_state_lock(target, "burst-review"):
         state = load_state(target)
         _verify_lease(target, state, owner_nonce)
+        _assert_pinned_inputs(state)
         document = _find_current_document(state)
         evidence_hashes: dict[str, str] | None = None
         if visual_status == "pass":
@@ -1353,17 +1473,18 @@ def burst_review(
         if visual_status == "fail":
             document["state"] = "REVIEWED_FAIL"
             _append_error(document, "VISUAL_REVIEW_FAILED")
-            cleanup = _cleanup_owned(state["burst"].get("ownedRootProcessId"))
+            cleanup = _cleanup_owned(document.get("openerResult"))
             document["openerResult"] = {
                 **(document.get("openerResult") or {}),
                 "cleanup": cleanup,
             }
             state["burst"]["ownedRootProcessId"] = None
-            _release_lease(target, state, owner_nonce)
-            state["burst"]["ownerNonce"] = None
-            state["burst"]["releasedAt"] = utc_now()
-            _touch_state(state)
-            atomic_write_json(target, state)
+            _commit_lease_release(
+                target,
+                state,
+                owner_nonce,
+                "burst-review-failed-releasing",
+            )
             append_journal(target, "burst-review-failed", label=document["label"])
             return {
                 "ok": True,
@@ -1393,7 +1514,7 @@ def burst_review(
                 raise
             raise OrchestratorError(f"RECEIPT_RECORD_FAILED: {type(exc).__name__}: {exc}") from exc
 
-        cleanup = _cleanup_owned(state["burst"].get("ownedRootProcessId"))
+        cleanup = _cleanup_owned(document.get("openerResult"))
         document["openerResult"] = {
             **(document.get("openerResult") or {}),
             "cleanup": cleanup,
@@ -1419,11 +1540,12 @@ def burst_review(
             _touch_state(state, forced_status="RECOVERY_REQUIRED")
             atomic_write_json(target, state)
             append_journal(target, "burst-paused-existing-hwp", processCount=len(snapshot))
-            _release_lease(target, state, owner_nonce)
-            state["burst"]["ownerNonce"] = None
-            state["burst"]["releasedAt"] = utc_now()
-            _touch_state(state)
-            atomic_write_json(target, state)
+            _commit_lease_release(
+                target,
+                state,
+                owner_nonce,
+                "burst-paused-existing-hwp-releasing",
+            )
             return {
                 "ok": True,
                 "command": "burst-review",
@@ -1434,11 +1556,12 @@ def burst_review(
 
         next_document = _next_live_document(state)
         if next_document is None:
-            _release_lease(target, state, owner_nonce)
-            state["burst"]["ownerNonce"] = None
-            state["burst"]["releasedAt"] = utc_now()
-            _touch_state(state)
-            atomic_write_json(target, state)
+            _commit_lease_release(
+                target,
+                state,
+                owner_nonce,
+                "burst-complete-releasing",
+            )
             append_journal(target, "burst-complete", summary=state["summary"])
         else:
             _open_next_live(state, target, owner_nonce, Path(state["burst"]["hwpExe"]) if state["burst"].get("hwpExe") else None, next_document)
@@ -1466,6 +1589,21 @@ def recover(
     target = state_path.expanduser().resolve(strict=False)
     with exclusive_state_lock(target, "recover"):
         state = load_state(target)
+        if not burst_lock_path(target).exists():
+            if not state.get("burst", {}).get("releasePending"):
+                raise OrchestratorError("BURST_LEASE_MISSING")
+            state["burst"] = _empty_burst()
+            _touch_state(state)
+            atomic_write_json(target, state)
+            append_journal(target, "recover-release-finalized", resetDocuments=0)
+            return {
+                "ok": True,
+                "command": "recover",
+                "status": state["status"],
+                "summary": state["summary"],
+                "resetDocuments": 0,
+                "finalizedRelease": True,
+            }
         lease = _read_lease(target)
         if lease.get("batchNonce") != state.get("batchNonce"):
             raise OrchestratorError("BURST_BATCH_NONCE_MISMATCH")
@@ -1614,4 +1752,3 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

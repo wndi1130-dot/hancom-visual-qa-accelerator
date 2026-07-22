@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from datetime import timedelta
 from pathlib import Path
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "skills" / "hancom-visual-qa-accelerator" / "scripts"
@@ -165,10 +165,21 @@ class OrchestratorTests(unittest.TestCase):
 
     def test_prepare_rejects_parallel_state_lock(self) -> None:
         self._enqueue()
+        with orchestrator.exclusive_state_lock(self.state_path, "holder"):
+            with self.assertRaisesRegex(orchestrator.OrchestratorError, "STATE_LOCK_EXISTS"):
+                orchestrator.prepare(self.state_path)
+
+    def test_orphan_state_lock_sidecar_is_reusable(self) -> None:
+        self._enqueue()
         lock = orchestrator.state_lock_path(self.state_path)
-        lock.write_text("{}", encoding="utf-8")
-        with self.assertRaisesRegex(orchestrator.OrchestratorError, "STATE_LOCK_EXISTS"):
-            orchestrator.prepare(self.state_path)
+        lock.write_text('{"pid": 999999, "createdAt": "2020-01-01T00:00:00Z"}', encoding="utf-8")
+        with patch.object(
+            orchestrator,
+            "_run_queue",
+            return_value=self._queue_report(orchestrator.load_state(self.state_path)),
+        ):
+            result = orchestrator.prepare(self.state_path)
+        self.assertTrue(result["ok"])
 
     def test_prepare_cannot_bypass_explicit_recover(self) -> None:
         self._enqueue()
@@ -246,6 +257,49 @@ class OrchestratorTests(unittest.TestCase):
             with self.assertRaisesRegex(orchestrator.OrchestratorError, "SUBMISSION_CACHE_NONZERO"):
                 orchestrator.burst_start(self.state_path)
         self.assertEqual(orchestrator.load_state(self.state_path)["status"], "RECOVERY_REQUIRED")
+
+    def test_load_rejects_tampered_submission_inheritance_and_idempotency(self) -> None:
+        self._enqueue(submission=True, receipt_store=self.receipts)
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        state["allowReceiptInheritance"] = True
+        orchestrator.atomic_write_json(self.state_path, state)
+        with self.assertRaisesRegex(
+            orchestrator.OrchestratorError,
+            "SUBMISSION_RECEIPT_INHERITANCE_FORBIDDEN",
+        ):
+            orchestrator.load_state(self.state_path)
+
+        state["allowReceiptInheritance"] = False
+        state["idempotencyKey"] = "0" * 64
+        orchestrator.atomic_write_json(self.state_path, state)
+        with self.assertRaisesRegex(
+            orchestrator.OrchestratorError,
+            "STATE_IDEMPOTENCY_KEY_MISMATCH",
+        ):
+            orchestrator.load_state(self.state_path)
+
+    def test_burst_review_rechecks_pinned_inputs_before_observation(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["documents"][0]["state"] = "REVIEW_PENDING"
+        state["documents"][0]["reviewDraft"] = orchestrator.build_review_draft(
+            state["documents"][0], "E" * 64, "document.hwpx"
+        )
+        state["burst"].update(
+            {
+                "ownerNonce": "owner",
+                "batchNonce": state["batchNonce"],
+                "currentDocument": state["documents"][0]["path"],
+            }
+        )
+        orchestrator.atomic_write_json(self.state_path, state)
+        self._write_lease(state)
+        self.manifest.write_text(
+            self.manifest.read_text(encoding="utf-8") + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(orchestrator.OrchestratorError, "MANIFEST_TOCTOU"):
+            orchestrator.burst_review(self.state_path, "owner", "fail")
 
     def test_review_draft_observations_start_null(self) -> None:
         state = self._enqueue()
@@ -344,6 +398,224 @@ class OrchestratorTests(unittest.TestCase):
             orchestrator.burst_start(self.state_path)
         self.assertTrue(orchestrator.burst_lock_path(self.state_path).exists())
 
+    def test_release_intent_recovers_after_lease_deleted_before_final_state_write(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["documents"][0]["state"] = "REVIEWED_FAIL"
+        state["burst"].update(
+            {
+                "ownerNonce": "owner",
+                "batchNonce": state["batchNonce"],
+                "currentDocument": state["documents"][0]["path"],
+            }
+        )
+        orchestrator.atomic_write_json(self.state_path, state)
+        self._write_lease(state)
+        original_write = orchestrator.atomic_write_json
+        state_writes = 0
+
+        def fail_second_state_write(path, value):
+            nonlocal state_writes
+            if Path(path) == self.state_path:
+                state_writes += 1
+                if state_writes == 2:
+                    raise OSError("final state write interrupted")
+            return original_write(path, value)
+
+        with patch.object(orchestrator, "atomic_write_json", side_effect=fail_second_state_write):
+            with self.assertRaises(OSError):
+                orchestrator._commit_lease_release(
+                    self.state_path,
+                    state,
+                    "owner",
+                    "test-release-pending",
+                )
+        interrupted = orchestrator.load_state(self.state_path)
+        self.assertTrue(interrupted["burst"]["releasePending"])
+        self.assertFalse(orchestrator.burst_lock_path(self.state_path).exists())
+        result = orchestrator.recover(
+            self.state_path,
+            confirm_stale=True,
+            stale_after_seconds=1,
+        )
+        recovered = orchestrator.load_state(self.state_path)
+        self.assertTrue(result["finalizedRelease"])
+        self.assertFalse(recovered["burst"]["releasePending"])
+        self.assertIsNone(recovered["burst"]["ownerNonce"])
+        self.assertEqual(recovered["documents"][0]["state"], "REVIEWED_FAIL")
+
+    def test_terminal_document_survives_resume_queue_refresh(self) -> None:
+        second_document, second_plan = self._add_second_document()
+        self._enqueue(receipt_store=self.receipts)
+        state = orchestrator.load_state(self.state_path)
+        first = state["documents"][0]
+        second = state["documents"][1]
+        first["state"] = "DONE_LIVE"
+        first["receiptId"] = "receipt-finished"
+        first["reviewDraft"] = {"visualStatus": "pass"}
+        second["state"] = "VISUAL_QUEUED"
+        queue = self._queue_report(state, environment="E" * 64)
+        second_gate = dict(queue["documents"][0])
+        second_gate.update(
+            {
+                "label": second["label"],
+                "path": second["path"],
+                "expectedWindowTitlePrefix": second_document.name,
+                "file": {"sha256": second["documentSha256"]},
+                "planValidation": {"sha256": second["planSha256"]},
+                "receiptKeyFields": {
+                    **second_gate["receiptKeyFields"],
+                    "fileSha256": second["documentSha256"],
+                    "planSha256": second["planSha256"],
+                },
+            }
+        )
+        second_gate["receiptKey"] = orchestrator.canonical_json_sha256(
+            second_gate["receiptKeyFields"]
+        )
+        queue["documents"].append(second_gate)
+        orchestrator._apply_queue_report(state, self.state_path, queue, "E" * 64)
+        self.assertEqual(first["state"], "DONE_LIVE")
+        self.assertEqual(first["receiptId"], "receipt-finished")
+        self.assertEqual(first["reviewDraft"], {"visualStatus": "pass"})
+        self.assertEqual(second["state"], "VISUAL_QUEUED")
+
+    def test_receipt_store_lock_blocks_second_batch_writer(self) -> None:
+        self._enqueue(receipt_store=self.receipts)
+        state = orchestrator.load_state(self.state_path)
+        document = state["documents"][0]
+        review = {"evidenceSha256": {"unused.png": "0" * 64}}
+        lock = orchestrator.receipt_store_lock_path(self.receipts)
+        with orchestrator.exclusive_file_lock(
+            lock,
+            "holder",
+            busy_code="RECEIPT_STORE_LOCK_EXISTS",
+        ):
+            with self.assertRaisesRegex(
+                orchestrator.OrchestratorError,
+                "RECEIPT_STORE_LOCK_EXISTS",
+            ):
+                orchestrator._recorder(state, self.state_path, document, review)
+
+    def test_cleanup_refuses_pid_reuse_extra_process_and_extra_window(self) -> None:
+        expected = {
+            "processId": 321,
+            "creationTime100ns": 10,
+            "imagePath": r"C:\\Hwp.exe",
+        }
+        reused = {**expected, "creationTime100ns": 11}
+        with patch.object(opener_v1, "hwp_processes", return_value=[reused]), patch.object(
+            opener_v1, "visible_windows"
+        ) as windows:
+            result = opener_v1.cleanup_launched_hwp(
+                321,
+                expected_root_identity=expected,
+            )
+        self.assertEqual(result["failureCode"], "PROCESS_IDENTITY_MISMATCH")
+        self.assertEqual(result["wmCloseWindowHandles"], [])
+        self.assertEqual(result["terminatedProcessIds"], [])
+        windows.assert_not_called()
+
+        user = {
+            "processId": 999,
+            "parentProcessId": 1,
+            "exeName": "Hwp.exe",
+            "creationTime100ns": 12,
+            "imagePath": r"C:\\Hwp.exe",
+        }
+        current = {**expected, "parentProcessId": 1, "exeName": "Hwp.exe"}
+        with patch.object(opener_v1, "hwp_processes", return_value=[current, user]), patch.object(
+            opener_v1, "visible_windows"
+        ) as windows:
+            result = opener_v1.cleanup_launched_hwp(
+                321,
+                expected_root_identity=expected,
+            )
+        self.assertEqual(result["failureCode"], "AMBIGUOUS_HWP_PROCESS_SET")
+        windows.assert_not_called()
+
+        with patch.object(opener_v1, "hwp_processes", return_value=[current]), patch.object(
+            opener_v1,
+            "visible_windows",
+            return_value=[
+                {"windowHandle": 10, "processId": 321, "title": "expected"},
+                {"windowHandle": 11, "processId": 321, "title": "user window"},
+            ],
+        ):
+            result = opener_v1.cleanup_launched_hwp(
+                321,
+                expected_root_identity=expected,
+                expected_window_handle=10,
+                expected_window_identity=expected,
+            )
+        self.assertEqual(result["failureCode"], "AMBIGUOUS_OWNED_HWP_WINDOWS")
+        self.assertEqual(result["wmCloseWindowHandles"], [])
+        self.assertEqual(result["terminatedProcessIds"], [])
+
+    def test_cleanup_accepts_only_windows_captured_at_open(self) -> None:
+        expected = {
+            "processId": 321,
+            "creationTime100ns": 10,
+            "imagePath": r"C:\\Hwp.exe",
+        }
+        current = {**expected, "parentProcessId": 1, "exeName": "Hwp.exe"}
+        windows = [
+            {"windowHandle": 10, "processId": 321, "title": "document.hwpx - 한글"},
+            {"windowHandle": 11, "processId": 321, "title": "빈 문서 1 - 한글"},
+        ]
+        user32 = MagicMock()
+        with patch.object(
+            opener_v1,
+            "hwp_processes",
+            side_effect=[[current], [], []],
+        ), patch.object(opener_v1, "visible_windows", return_value=windows), patch.object(
+            opener_v1.ctypes,
+            "WinDLL",
+            return_value=user32,
+        ):
+            result = opener_v1.cleanup_launched_hwp(
+                321,
+                expected_root_identity=expected,
+                expected_window_handle=10,
+                expected_window_identity=expected,
+                expected_windows=windows,
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["wmCloseWindowHandles"], [10, 11])
+        self.assertEqual(
+            [call.args[0] for call in user32.PostMessageW.call_args_list],
+            [10, 11],
+        )
+
+    def test_hwp_process_snapshot_tolerates_only_verified_exit_race(self) -> None:
+        basic = {
+            "processId": 321,
+            "parentProcessId": 1,
+            "exeName": "Hwp.exe",
+        }
+        with patch.object(
+            opener_v1,
+            "basic_hwp_processes",
+            side_effect=[[basic], []],
+        ), patch.object(
+            opener_v1,
+            "process_identity",
+            side_effect=OSError("process exited"),
+        ):
+            self.assertEqual(opener_v1.hwp_processes(), [])
+
+        with patch.object(
+            opener_v1,
+            "basic_hwp_processes",
+            side_effect=[[basic], [basic]],
+        ), patch.object(
+            opener_v1,
+            "process_identity",
+            side_effect=OSError("identity unavailable"),
+        ):
+            with self.assertRaises(OSError):
+                opener_v1.hwp_processes()
+
     def test_label_is_data_and_never_in_command(self) -> None:
         malicious = "x; --submission $(touch pwned)"
         self.manifest.write_text(
@@ -431,6 +703,20 @@ class OrchestratorTests(unittest.TestCase):
         current["reviewDraft"] = orchestrator.build_review_draft(
             current, "E" * 64, "document.hwpx"
         )
+        current["openerResult"] = {
+            "launchProcessId": 321,
+            "launchProcessIdentity": {
+                "processId": 321,
+                "creationTime100ns": 10,
+                "imagePath": r"C:\\Hwp.exe",
+            },
+            "windowHandle": 10,
+            "windowProcessIdentity": {
+                "processId": 321,
+                "creationTime100ns": 10,
+                "imagePath": r"C:\\Hwp.exe",
+            },
+        }
         state["burst"].update(
             {
                 "ownerNonce": "owner",
@@ -468,7 +754,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(after["documents"][1]["state"], "VISUAL_QUEUED")
         self.assertIn("EXISTING_HWP_PROCESS", after["documents"][1]["errors"])
         self.assertFalse(orchestrator.burst_lock_path(self.state_path).exists())
-        cleanup.assert_called_once_with(321)
+        cleanup.assert_called_once_with(current["openerResult"])
         open_next.assert_not_called()
 
     def test_public_source_has_no_private_path_or_secret_markers(self) -> None:

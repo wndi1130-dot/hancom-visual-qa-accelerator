@@ -18,6 +18,7 @@ Use this skill to prepare many HWPX checks without GUI work, then finish them in
 - Never accept a receipt without matching file, plan, runtime, gate-script, environment, review scope, unexpired TTL, and existing image evidence.
 - Never treat a generic accessibility match for `보안` as a warning dialog; require an owned modal and an exact warning phrase.
 - Never auto-steal a burst lease or terminate an Hwp process the orchestrator did not launch.
+- Never treat a PID alone as process ownership; require the recorded creation time, executable identity, and expected window handle before cleanup.
 - If an Hwp process already exists or appears during a burst, preserve the user's windows, stop automatic progression, and require a new explicit foreground action.
 
 ## Workflow
@@ -37,7 +38,9 @@ Use this skill to prepare many HWPX checks without GUI work, then finish them in
 - A changed file after queue creation must fail the opener or receipt recorder by SHA mismatch.
 - `prepare` cannot bypass an interrupted foreground lease; explicit stale recovery is required.
 - Missing or expired evidence returns the document to live review.
-- Evidence changed between observation and receipt commit leaves the real receipt store unchanged.
+- Evidence changed between observation and receipt commit leaves the real receipt store unchanged; cooperating batches sharing a receipt store are serialized by an OS lock.
+- A crash-left command-lock sidecar does not deadlock the batch because ownership is an OS lock, not file existence.
+- A lease release interrupted between deletion and the final state write remains recoverable through its recorded `releasePending` intent.
 - Environment, plan, gate script, version, or scope mismatch returns the document to live review.
 - Direct-open failure does not authorize extra keystrokes; use the documented Launcher fallback with at most one calibration screenshot.
 - A receipt is reuse evidence, not proof that later edits are visually correct.

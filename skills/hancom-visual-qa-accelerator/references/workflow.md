@@ -105,11 +105,11 @@ Record a pass:
   --evidence '<absolute final image.png>'
 ```
 
-A pass requires the title match, at least one page view, and at least one absolute PNG/JPG/JPEG/WEBP evidence path. The orchestrator stages receipt output, verifies the observed evidence SHA against the staged receipt and current file, checks the real receipt store has not changed concurrently, and only then commits it.
+A pass requires the title match, at least one page view, and at least one absolute PNG/JPG/JPEG/WEBP evidence path. The orchestrator serializes cooperating writers with a receipt-store OS lock, stages receipt output, verifies the observed evidence SHA against the staged receipt and current file, checks for out-of-band store changes, and only then commits it.
 
 Record a fail with `--visual-status fail`. A failed document is not receipted.
 
-After a pass, the orchestrator closes only the Hwp tree it launched. It opens the next live document only when the Hwp process list is empty. If a user Hwp appears, it preserves that process, leaves remaining documents queued, releases the burst, and requires a new explicit `burst-start`.
+After a pass, the orchestrator closes only the identity-pinned Hwp process and window it launched. PID, process creation time, executable path, and expected window handle must still match. An extra Hwp process, a reused PID, or an additional window makes cleanup fail closed without posting `WM_CLOSE` or terminating any process. It opens the next live document only when the Hwp process list is empty. If a user Hwp appears, it preserves that process, leaves remaining documents queued, releases the burst, and requires a new explicit `burst-start`.
 
 ## 5. Recover an interrupted burst
 
@@ -120,11 +120,13 @@ Leases are never stolen automatically. After the configured stale interval:
   --state $state --confirm-stale --stale-after-seconds 1800
 ```
 
-Recovery requires both an existing stale lease and `--confirm-stale`. It clears partial opener, review, evidence, and receipt fields and returns interrupted documents to `GATE_PENDING`. It never terminates Hwp. Run `prepare` again, confirm no user Hwp remains, and obtain a fresh foreground approval.
+Recovery normally requires both an existing stale lease and `--confirm-stale`. Lease release first records `releasePending`; if the final state write is interrupted after lease deletion, the same explicit recovery command finalizes that recorded release intent without inventing review data. Other missing-lease states still fail closed. Recovery clears partial opener, review, evidence, and receipt fields and returns interrupted documents to `GATE_PENDING`. It never terminates Hwp. Run `prepare` again, confirm no user Hwp remains, and obtain a fresh foreground approval.
 
 ## 6. State and audit files
 
-The root state `hancom.visual_qa_batch_state.v1` is the only recovery truth. Writes use a temporary UTF-8 JSON file, `flush`, `fsync`, and `os.replace`. The adjacent journal is append-only audit data and is never replayed as state.
+The root state `hancom.visual_qa_batch_state.v1` is the only recovery truth. Writes use a temporary UTF-8 JSON file, `flush`, `fsync`, and `os.replace`. This provides whole-file atomicity during normal operation; it does not claim power-loss durability for rename metadata. The adjacent journal is append-only audit data and is never replayed as state.
+
+The `<state>.lock` and receipt-store `.lock` files are persistent diagnostic sidecars. Active exclusion comes from an OS file lock, which the operating system releases when a process exits; an unlocked sidecar left by a crash is reusable and does not permanently block `recover`.
 
 Keep these local and out of public ZIPs:
 
@@ -132,6 +134,7 @@ Keep these local and out of public ZIPs:
 - `<state>.journal.jsonl`
 - `<state>.lock`
 - `<state>.burst.lock`
+- `<receipt-store>.lock`
 - queue, completed-queue, receipt, review, and evidence files
 
 ## 7. Lower-level v1 tools

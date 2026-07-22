@@ -26,6 +26,7 @@ TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 MAX_PATH = 260
 PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 WM_CLOSE = 0x0010
 
 
@@ -62,6 +63,13 @@ class VS_FIXEDFILEINFO(ctypes.Structure):
     ]
 
 
+class FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", wintypes.DWORD),
+        ("dwHighDateTime", wintypes.DWORD),
+    ]
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -80,7 +88,75 @@ def sha256_json(value: object) -> str:
     return hashlib.sha256(payload).hexdigest().upper()
 
 
-def hwp_processes() -> list[dict[str, Any]]:
+def process_identity(process_id: int) -> dict[str, Any]:
+    """Return PID-reuse-resistant identity for a live Windows process."""
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, process_id)
+    if not handle:
+        raise OSError(ctypes.get_last_error(), f"OpenProcess failed for PID {process_id}")
+    try:
+        created = FILETIME()
+        exited = FILETIME()
+        kernel = FILETIME()
+        user = FILETIME()
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(created),
+            ctypes.byref(exited),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
+            raise OSError(ctypes.get_last_error(), f"GetProcessTimes failed for PID {process_id}")
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            raise OSError(
+                ctypes.get_last_error(),
+                f"QueryFullProcessImageNameW failed for PID {process_id}",
+            )
+        created_value = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        return {
+            "processId": int(process_id),
+            "creationTime100ns": created_value,
+            "imagePath": os.path.normcase(os.path.abspath(buffer.value)),
+        }
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def same_process_identity(expected: object, actual: object) -> bool:
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return False
+    return (
+        int(expected.get("processId", -1)) == int(actual.get("processId", -2))
+        and int(expected.get("creationTime100ns", -1))
+        == int(actual.get("creationTime100ns", -2))
+        and os.path.normcase(str(expected.get("imagePath", "")))
+        == os.path.normcase(str(actual.get("imagePath", "__missing__")))
+    )
+
+
+def basic_hwp_processes() -> list[dict[str, Any]]:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == INVALID_HANDLE_VALUE:
@@ -103,6 +179,32 @@ def hwp_processes() -> list[dict[str, Any]]:
                     break
     finally:
         kernel32.CloseHandle(snapshot)
+    return processes
+
+
+def hwp_processes() -> list[dict[str, Any]]:
+    """Return identity-pinned Hwp processes, tolerating a verified exit race."""
+
+    processes: list[dict[str, Any]] = []
+    for basic in basic_hwp_processes():
+        process_id = int(basic["processId"])
+        try:
+            identity = process_identity(process_id)
+        except OSError:
+            still_listed = any(
+                int(item["processId"]) == process_id
+                for item in basic_hwp_processes()
+            )
+            if still_listed:
+                raise
+            continue
+        processes.append(
+            {
+                **basic,
+                "creationTime100ns": identity["creationTime100ns"],
+                "imagePath": identity["imagePath"],
+            }
+        )
     return processes
 
 
@@ -150,24 +252,152 @@ def owned_process_ids(processes: list[dict[str, Any]], root_process_id: int) -> 
     return owned
 
 
-def cleanup_launched_hwp(root_process_id: int) -> dict[str, Any]:
-    """Close and, if necessary, terminate only the Hwp tree launched by this call."""
+def cleanup_launched_hwp(
+    root_process_id: int,
+    *,
+    expected_root_identity: object,
+    expected_window_handle: object = None,
+    expected_window_identity: object = None,
+    expected_windows: object = None,
+) -> dict[str, Any]:
+    """Close only the identity-pinned Hwp process/window opened by this call."""
+
+    base = {
+        "rootProcessId": root_process_id,
+        "ownedProcessIds": [],
+        "wmCloseWindowHandles": [],
+        "terminatedProcessIds": [],
+        "remainingOwnedProcessIds": [],
+    }
+    if not isinstance(expected_root_identity, dict):
+        return {**base, "ok": False, "failureCode": "PROCESS_IDENTITY_REQUIRED"}
+    expected_identities = [expected_root_identity]
+    if isinstance(expected_window_identity, dict) and not same_process_identity(
+        expected_root_identity, expected_window_identity
+    ):
+        expected_identities.append(expected_window_identity)
+    expected_by_pid = {
+        int(item["processId"]): item
+        for item in expected_identities
+        if isinstance(item.get("processId"), int)
+    }
+    if not expected_by_pid:
+        return {**base, "ok": False, "failureCode": "PROCESS_IDENTITY_REQUIRED"}
+
     before = hwp_processes()
-    owned = owned_process_ids(before, root_process_id)
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    posted_to: list[int] = []
-    for item in visible_windows():
-        if int(item["processId"]) in owned:
-            user32.PostMessageW(int(item["windowHandle"]), WM_CLOSE, 0, 0)
-            posted_to.append(int(item["windowHandle"]))
+    current_by_pid = {int(item["processId"]): item for item in before}
+    for process_id, expected in expected_by_pid.items():
+        actual = current_by_pid.get(process_id)
+        if actual is not None and not same_process_identity(expected, actual):
+            return {
+                **base,
+                "ok": False,
+                "failureCode": "PROCESS_IDENTITY_MISMATCH",
+                "mismatchedProcessId": process_id,
+            }
+    unexpected = sorted(set(current_by_pid) - set(expected_by_pid))
+    if unexpected:
+        return {
+            **base,
+            "ok": False,
+            "failureCode": "AMBIGUOUS_HWP_PROCESS_SET",
+            "unexpectedHwpProcessIds": unexpected,
+        }
+
+    active_owned = {
+        process_id
+        for process_id, expected in expected_by_pid.items()
+        if process_id in current_by_pid
+        and same_process_identity(expected, current_by_pid[process_id])
+    }
+    base["ownedProcessIds"] = sorted(active_owned)
+    if not active_owned:
+        return {**base, "ok": True, "alreadyExited": True}
+
+    owned_windows = [
+        item for item in visible_windows() if int(item["processId"]) in active_owned
+    ]
+    window_handles_to_close: list[int] = []
+    if isinstance(expected_windows, list) and expected_windows:
+        expected_window_map = {
+            int(item["windowHandle"]): item
+            for item in expected_windows
+            if isinstance(item, dict)
+            and item.get("windowHandle") not in (None, "")
+            and item.get("processId") not in (None, "")
+        }
+        current_window_map = {
+            int(item["windowHandle"]): item for item in owned_windows
+        }
+        if set(expected_window_map) != set(current_window_map):
+            return {
+                **base,
+                "ok": False,
+                "failureCode": "AMBIGUOUS_OWNED_HWP_WINDOWS",
+                "expectedWindowHandles": sorted(expected_window_map),
+                "currentWindowHandles": sorted(current_window_map),
+            }
+        for handle, expected_window in expected_window_map.items():
+            current_window = current_window_map[handle]
+            if (
+                int(current_window["processId"])
+                != int(expected_window["processId"])
+                or str(current_window.get("title", ""))
+                != str(expected_window.get("title", ""))
+            ):
+                return {
+                    **base,
+                    "ok": False,
+                    "failureCode": "OWNED_HWP_WINDOW_IDENTITY_MISMATCH",
+                    "mismatchedWindowHandle": handle,
+                }
+        window_handles_to_close = sorted(expected_window_map)
+    elif expected_window_handle not in (None, ""):
+        expected_handle = int(expected_window_handle)
+        matching = [
+            item
+            for item in owned_windows
+            if int(item["windowHandle"]) == expected_handle
+            and (
+                not isinstance(expected_window_identity, dict)
+                or int(item["processId"])
+                == int(expected_window_identity.get("processId", -1))
+            )
+        ]
+        extras = [
+            int(item["windowHandle"])
+            for item in owned_windows
+            if int(item["windowHandle"]) != expected_handle
+        ]
+        if len(matching) != 1 or extras:
+            return {
+                **base,
+                "ok": False,
+                "failureCode": "AMBIGUOUS_OWNED_HWP_WINDOWS",
+                "unexpectedWindowHandles": extras,
+            }
+        window_handles_to_close = [expected_handle]
+    elif owned_windows:
+        return {
+            **base,
+            "ok": False,
+            "failureCode": "EXPECTED_WINDOW_IDENTITY_REQUIRED",
+        }
+
+    if window_handles_to_close:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        for handle in window_handles_to_close:
+            user32.PostMessageW(handle, WM_CLOSE, 0, 0)
+        base["wmCloseWindowHandles"] = window_handles_to_close
 
     deadline = time.monotonic() + 2.0
     remaining: set[int] = set()
     while time.monotonic() < deadline:
+        snapshot = {int(item["processId"]): item for item in hwp_processes()}
         remaining = {
-            int(item["processId"])
-            for item in hwp_processes()
-            if int(item["processId"]) in owned
+            process_id
+            for process_id, expected in expected_by_pid.items()
+            if process_id in snapshot and same_process_identity(expected, snapshot[process_id])
         }
         if not remaining:
             break
@@ -183,6 +413,12 @@ def cleanup_launched_hwp(root_process_id: int) -> dict[str, Any]:
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
         for process_id in sorted(remaining, reverse=True):
+            try:
+                current = process_identity(process_id)
+            except OSError:
+                continue
+            if not same_process_identity(expected_by_pid[process_id], current):
+                continue
             handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, process_id)
             if not handle:
                 continue
@@ -193,15 +429,15 @@ def cleanup_launched_hwp(root_process_id: int) -> dict[str, Any]:
                 kernel32.CloseHandle(handle)
         time.sleep(0.5)
 
+    final_snapshot = {int(item["processId"]): item for item in hwp_processes()}
     remaining_after = {
-        int(item["processId"])
-        for item in hwp_processes()
-        if int(item["processId"]) in owned
+        process_id
+        for process_id, expected in expected_by_pid.items()
+        if process_id in final_snapshot
+        and same_process_identity(expected, final_snapshot[process_id])
     }
     return {
-        "rootProcessId": root_process_id,
-        "ownedProcessIds": sorted(owned),
-        "wmCloseWindowHandles": posted_to,
+        **base,
         "terminatedProcessIds": terminated,
         "remainingOwnedProcessIds": sorted(remaining_after),
         "ok": not remaining_after,
@@ -306,6 +542,19 @@ def fail(result: dict[str, Any], code: str, *, exit_code: int = 1, error: str | 
     return exit_code
 
 
+def cleanup_from_open_result(
+    result: dict[str, Any],
+    started: subprocess.Popen[bytes],
+) -> dict[str, Any]:
+    return cleanup_launched_hwp(
+        started.pid,
+        expected_root_identity=result.get("launchProcessIdentity"),
+        expected_window_handle=result.get("windowHandle"),
+        expected_window_identity=result.get("windowProcessIdentity"),
+        expected_windows=result.get("hwpWindowsAfter"),
+    )
+
+
 def command_environment(args: argparse.Namespace) -> int:
     try:
         if os.name != "nt":
@@ -364,44 +613,52 @@ def command_open(args: argparse.Namespace) -> int:
 
         started = subprocess.Popen([str(hwp_exe), str(document)])
         result["launchProcessId"] = started.pid
+        result["launchProcessIdentity"] = process_identity(started.pid)
         deadline = time.monotonic() + args.timeout_seconds
         matches: list[dict[str, Any]] = []
         processes: list[dict[str, Any]] = []
+        windows: list[dict[str, Any]] = []
         while time.monotonic() < deadline:
             time.sleep(0.25)
             processes = hwp_processes()
             process_ids = {item["processId"] for item in processes}
+            windows = visible_windows()
             matches = [
                 item
-                for item in visible_windows()
+                for item in windows
                 if item["processId"] in process_ids
                 and item["title"].lower().startswith(document.name.lower())
             ]
             if len(matches) == 1:
                 break
         result["hwpProcessesAfter"] = processes
+        result["hwpWindowsAfter"] = [
+            item for item in windows if item["processId"] in process_ids
+        ]
+        if len(matches) == 1:
+            result["windowProcessId"] = matches[0]["processId"]
+            result["windowHandle"] = matches[0]["windowHandle"]
+            result["windowTitle"] = matches[0]["title"]
+            result["windowProcessIdentity"] = process_identity(matches[0]["processId"])
         if len(processes) != 1:
-            result["cleanup"] = cleanup_launched_hwp(started.pid)
+            result["cleanup"] = cleanup_from_open_result(result, started)
             return fail(result, "UNEXPECTED_HWP_PROCESS_COUNT")
         if len(matches) != 1:
-            result["cleanup"] = cleanup_launched_hwp(started.pid)
+            result["cleanup"] = cleanup_from_open_result(result, started)
             return fail(result, "EXPECTED_WINDOW_NOT_FOUND")
         sha_after = sha256_file(document)
         result["shaAfter"] = sha_after
         if sha_after != sha_before:
-            result["cleanup"] = cleanup_launched_hwp(started.pid)
+            result["cleanup"] = cleanup_from_open_result(result, started)
             return fail(result, "POSTLAUNCH_SHA_MISMATCH")
         result["ok"] = True
         result["failureCode"] = None
-        result["windowProcessId"] = matches[0]["processId"]
-        result["windowHandle"] = matches[0]["windowHandle"]
-        result["windowTitle"] = matches[0]["title"]
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         if started is not None:
             try:
-                result["cleanup"] = cleanup_launched_hwp(started.pid)
+                result["cleanup"] = cleanup_from_open_result(result, started)
             except OSError as cleanup_error:
                 result["cleanup"] = {
                     "ok": False,
