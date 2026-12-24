@@ -67,7 +67,7 @@ def empty_store() -> dict[str, Any]:
 
 def read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError as exc:
         raise ValueError(f"JSON file not found: {path}") from exc
     except json.JSONDecodeError as exc:

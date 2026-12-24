@@ -32,6 +32,8 @@ RECEIPT_SCHEMA = "hancom.visual_qa_receipts.v1"
 DEFAULT_REVIEW_SCOPE = "all-required-pages"
 DEFAULT_STALE_AFTER_SECONDS = 1800
 SUPPORTED_EVIDENCE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+REASON_MAX_ITEMS = 10
+REASON_MAX_CHARS = 300
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 QUEUE_SCRIPT = SCRIPT_DIR / "prepare_visual_qa_queue.py"
@@ -101,7 +103,7 @@ def file_sha256(path: Path) -> str:
 
 def read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError as exc:
         raise OrchestratorError(f"JSON file not found: {path}") from exc
     except json.JSONDecodeError as exc:
@@ -917,6 +919,20 @@ def _commit_lease_release(
     atomic_write_json(state_path, state)
 
 
+def _script_failure(prefix: str, payload: Mapping[str, Any], returncode: int) -> str:
+    """Keep both the script failure code and its error text, each at most once."""
+
+    code = str(payload.get("failureCode") or "").strip()
+    reason = str(payload.get("error") or "").strip()
+    if not code and not reason:
+        return f"{prefix}: {returncode}"
+    parts = [prefix]
+    for value in (code, reason):
+        if value and value not in parts:
+            parts.append(value)
+    return ": ".join(parts)
+
+
 def _environment_fingerprint(hwp_exe: Path | None) -> dict[str, Any]:
     args = _command(OPENER_SCRIPT, "environment")
     if hwp_exe is not None:
@@ -925,7 +941,7 @@ def _environment_fingerprint(hwp_exe: Path | None) -> dict[str, Any]:
     payload = _json_from_output(result.stdout or "")
     if result.returncode != 0 or payload.get("ok") is not True:
         raise OrchestratorError(
-            f"ENVIRONMENT_PREFLIGHT_FAILED: {payload.get('failureCode') or payload.get('error') or result.returncode}"
+            _script_failure("ENVIRONMENT_PREFLIGHT_FAILED", payload, result.returncode)
         )
     fingerprint = str(payload.get("fingerprint") or "").upper()
     if len(fingerprint) != 64:
@@ -935,6 +951,29 @@ def _environment_fingerprint(hwp_exe: Path | None) -> dict[str, Any]:
     except ValueError as exc:
         raise OrchestratorError("ENVIRONMENT_FINGERPRINT_INVALID") from exc
     return payload
+
+
+def _burst_environment_rollback(
+    state_path: Path,
+    state: dict[str, Any],
+    owner_nonce: str,
+    burst_before_start: Mapping[str, Any],
+) -> bool:
+    """Undo burst-start when no Hancom window can have been opened yet."""
+
+    try:
+        _commit_lease_release(
+            state_path,
+            state,
+            owner_nonce,
+            "burst-environment-failed-releasing",
+        )
+    except Exception:
+        return False
+    state["burst"] = dict(burst_before_start)
+    _touch_state(state)
+    atomic_write_json(state_path, state)
+    return True
 
 
 def _open_document(state: Mapping[str, Any], document: Mapping[str, Any], hwp_exe: Path | None) -> dict[str, Any]:
@@ -954,7 +993,7 @@ def _open_document(state: Mapping[str, Any], document: Mapping[str, Any], hwp_ex
     payload = _json_from_output(result.stdout or "")
     if result.returncode != 0 or payload.get("ok") is not True:
         raise OrchestratorError(
-            f"DIRECT_OPEN_FAILED: {payload.get('failureCode') or payload.get('error') or result.returncode}"
+            _script_failure("DIRECT_OPEN_FAILED", payload, result.returncode)
         )
     return payload
 
@@ -1347,6 +1386,7 @@ def burst_start(state_path: Path, hwp_exe: Path | None = None) -> dict[str, Any]
         ):
             raise OrchestratorError("PREPARE_REQUIRED")
         owner_nonce = _create_lease(target, state, "burst-start")
+        burst_before_start = dict(state["burst"])
         now = utc_now()
         state["burst"].update(
             {
@@ -1366,8 +1406,13 @@ def burst_start(state_path: Path, hwp_exe: Path | None = None) -> dict[str, Any]
         _touch_state(state)
         atomic_write_json(target, state)
         append_journal(target, "burst-lease-created", ownerNonce=owner_nonce)
+        environment_failed = False
         try:
-            environment_result = _environment_fingerprint(executable)
+            try:
+                environment_result = _environment_fingerprint(executable)
+            except Exception:
+                environment_failed = True
+                raise
             fingerprint = str(environment_result["fingerprint"]).upper()
             state["burst"]["environmentFingerprint"] = fingerprint
             _heartbeat(target, state, owner_nonce, "burst-environment")
@@ -1415,6 +1460,24 @@ def burst_start(state_path: Path, hwp_exe: Path | None = None) -> dict[str, Any]
                 "currentLabel": next_document.get("label") if next_document else None,
             }
         except Exception as exc:
+            # No Hancom window exists yet, so an environment failure must not
+            # leave a lease the caller has to wait out.
+            if environment_failed and _burst_environment_rollback(
+                target,
+                state,
+                owner_nonce,
+                burst_before_start,
+            ):
+                append_journal(
+                    target,
+                    "burst-environment-failed-rolled-back",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                if isinstance(exc, OrchestratorError):
+                    raise
+                raise OrchestratorError(
+                    f"BURST_START_FAILED: {type(exc).__name__}: {exc}"
+                ) from exc
             state["burst"]["lastCommand"] = "burst-start-failed"
             for document in state["documents"]:
                 if document.get("state") == "OPENING":
@@ -1645,20 +1708,127 @@ def recover(
         }
 
 
+def _reason_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        message = value.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _reason_items(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        entries: Sequence[object] = value
+    else:
+        entries = [value]
+    items = [text for text in (_reason_text(entry) for entry in entries) if text]
+    return items
+
+
+def _finding_text(finding: object) -> str:
+    if not isinstance(finding, Mapping):
+        return _reason_text(finding)
+    code = str(finding.get("code") or "").strip()
+    message = finding.get("message")
+    if isinstance(message, str) and message.strip():
+        return f"{code}: {message.strip()}" if code else message.strip()
+    if code:
+        return code
+    return _reason_text(finding)
+
+
+def _clip_reason(text: str) -> str:
+    if len(text) <= REASON_MAX_CHARS:
+        return text
+    return text[: REASON_MAX_CHARS - 3] + "..."
+
+
+def _bounded_reasons(items: Sequence[str]) -> list[str]:
+    unique: list[str] = []
+    for item in items:
+        if item and item not in unique:
+            unique.append(item)
+    if not unique:
+        return []
+    if len(unique) > REASON_MAX_ITEMS:
+        remaining = len(unique) - (REASON_MAX_ITEMS - 1)
+        unique = unique[: REASON_MAX_ITEMS - 1] + [f"... and {remaining} more"]
+    return [_clip_reason(item) for item in unique]
+
+
+def _gate_reasons(gate: object) -> list[str]:
+    """Read the rejection reasons already stored in one gate result."""
+
+    if not isinstance(gate, Mapping):
+        return []
+    reasons: list[str] = []
+
+    plan_validation = gate.get("planValidation")
+    if isinstance(plan_validation, Mapping):
+        reasons.extend(_reason_items(plan_validation.get("errors")))
+        reasons.extend(_reason_items(plan_validation.get("error")))
+
+    file_report = gate.get("file")
+    if isinstance(file_report, Mapping):
+        status = file_report.get("status")
+        if isinstance(status, str) and status.strip() and status.strip() != "read":
+            reasons.append(status.strip())
+        reasons.extend(_reason_items(file_report.get("error")))
+
+    layout_lint = gate.get("layoutLint")
+    if isinstance(layout_lint, Mapping):
+        findings = layout_lint.get("findings")
+        entries: Sequence[object] = (
+            findings if isinstance(findings, (list, tuple)) else [findings]
+        )
+        for finding in entries:
+            text = _finding_text(finding)
+            if text:
+                reasons.append(text)
+        reasons.extend(_reason_items(layout_lint.get("error")))
+
+    safety = gate.get("editorOpenSafety")
+    if isinstance(safety, Mapping):
+        reasons.extend(_reason_items(safety.get("errors")))
+        reasons.extend(_reason_items(safety.get("error")))
+        package = safety.get("validatePackage")
+        if isinstance(package, Mapping):
+            reasons.extend(_reason_items(package.get("blockingErrors")))
+            reasons.extend(_reason_items(package.get("errors")))
+        document_report = safety.get("validateDocument")
+        if isinstance(document_report, Mapping):
+            reasons.extend(_reason_items(document_report.get("errors")))
+        reopen = safety.get("reopen")
+        if isinstance(reopen, Mapping):
+            reasons.extend(_reason_items(reopen.get("error")))
+
+    return _bounded_reasons(reasons)
+
+
 def status_payload(state: Mapping[str, Any]) -> dict[str, Any]:
     documents = []
     for document in state.get("documents", []):
         if not isinstance(document, Mapping):
             continue
-        documents.append(
-            {
-                "label": document.get("label"),
-                "state": document.get("state"),
-                "errorCodes": list(document.get("errors", []))
-                if isinstance(document.get("errors"), list)
-                else [],
-            }
-        )
+        entry = {
+            "label": document.get("label"),
+            "state": document.get("state"),
+            "errorCodes": list(document.get("errors", []))
+            if isinstance(document.get("errors"), list)
+            else [],
+        }
+        if document.get("state") == "GATED_REJECT":
+            entry["reasons"] = _gate_reasons(document.get("gateResult"))
+        documents.append(entry)
     burst = state.get("burst", {})
     return {
         "ok": True,

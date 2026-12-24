@@ -58,6 +58,8 @@ For reusable non-submission work, add `--receipt-store '<receipts.json>' --allow
 
 Continue only when every required document is `VISUAL_QUEUED` or `CACHE_CANDIDATE`. Stop on `GATED_REJECT`. The expected OPC manifest-fallback warning is normal.
 
+For a `GATED_REJECT` document, read `reasons` on the `status` entry to see the concrete rejection messages; `errorCodes` only names the failing gate. If you fix the document or the plan, its SHA is already pinned, so `enqueue` again into a new `--state` file (reusing the same state file stops with `PLAN_TOCTOU`).
+
 ## 3. Approve one foreground burst
 
 Before using any GUI tool, declare:

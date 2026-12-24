@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -926,6 +927,226 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(after["burst"]["ownerNonce"], "owner")
         self.assertTrue(orchestrator.burst_lock_path(self.state_path).exists())
         self.assertIn("OWNED_HWP_CLEANUP_FAILED", after["documents"][0]["errors"])
+
+    def test_bom_prefixed_manifest_and_plan_are_accepted_by_every_reader(self) -> None:
+        manifest_payload = {
+            "schemaVersion": "hancom.visual_qa_jobs.v1",
+            "documents": [
+                {"label": "bom-label", "path": self.document.name, "planPath": self.plan.name}
+            ],
+        }
+        plan_payload = {"title": "bom-plan"}
+        self.manifest.write_bytes(
+            b"\xef\xbb\xbf" + json.dumps(manifest_payload).encode("utf-8")
+        )
+        self.plan.write_bytes(b"\xef\xbb\xbf" + json.dumps(plan_payload).encode("utf-8"))
+        self.assertTrue(self.manifest.read_bytes().startswith(b"\xef\xbb\xbf"))
+
+        result = self._enqueue()
+        self.assertTrue(result["ok"])
+        state = orchestrator.load_state(self.state_path)
+        expected_manifest_sha = hashlib.sha256(self.manifest.read_bytes()).hexdigest().upper()
+        self.assertEqual(state["manifestSha256"], expected_manifest_sha)
+        self.assertNotEqual(
+            expected_manifest_sha,
+            hashlib.sha256(
+                json.dumps(manifest_payload).encode("utf-8")
+            ).hexdigest().upper(),
+        )
+        self.assertEqual(state["documents"][0]["planFileSha256"], orchestrator.file_sha256(self.plan))
+
+        self.assertEqual(orchestrator.read_json(self.manifest), manifest_payload)
+        self.assertEqual(queue_v1.read_json(self.manifest), manifest_payload)
+        self.assertEqual(receipts_v1.read_json(self.manifest), manifest_payload)
+        self.assertEqual(orchestrator.read_json(self.plan), plan_payload)
+        self.assertEqual(queue_v1.read_json(self.plan), plan_payload)
+        self.assertEqual(receipts_v1.read_json(self.plan), plan_payload)
+
+    def _gated_state(self, gate_result: object) -> dict:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["documents"][0]["state"] = "GATED_REJECT"
+        state["documents"][0]["gateResult"] = gate_result
+        return state
+
+    def test_status_reports_gate_reasons_only_for_gated_reject(self) -> None:
+        plan_errors = [
+            "schemaVersion must be 'hwpx.document_plan.v1' or 'hwpx.document_plan.v2'",
+            "blocks must be a non-empty list",
+        ]
+        state = self._gated_state(
+            {
+                "planValidation": {
+                    "status": "fail",
+                    "ok": False,
+                    "errors": plan_errors,
+                    "warnings": ["cosmetic-only warning"],
+                },
+            }
+        )
+        payload = orchestrator.status_payload(state)
+        document = payload["documents"][0]
+        self.assertEqual(document["reasons"], plan_errors)
+        self.assertNotIn("cosmetic-only warning", document["reasons"])
+        self.assertEqual(document["errorCodes"], [])
+
+        state["documents"][0]["state"] = "VISUAL_QUEUED"
+        self.assertNotIn("reasons", orchestrator.status_payload(state)["documents"][0])
+        state["documents"][0]["state"] = "GATE_PENDING"
+        self.assertNotIn("reasons", orchestrator.status_payload(state)["documents"][0])
+
+    def test_status_reasons_are_bounded_and_deduplicated(self) -> None:
+        twelve = [f"block {index} is invalid" for index in range(12)]
+        state = self._gated_state(
+            {"planValidation": {"status": "fail", "ok": False, "errors": twelve + twelve[:2]}}
+        )
+        reasons = orchestrator.status_payload(state)["documents"][0]["reasons"]
+        self.assertEqual(len(reasons), 10)
+        self.assertEqual(reasons[:9], twelve[:9])
+        self.assertIn("3", reasons[9])
+        self.assertEqual(len(set(reasons)), len(reasons))
+
+        long_reason = "x" * 600
+        state = self._gated_state(
+            {"planValidation": {"status": "fail", "ok": False, "errors": [long_reason]}}
+        )
+        clipped = orchestrator.status_payload(state)["documents"][0]["reasons"]
+        self.assertEqual(len(clipped), 1)
+        self.assertLessEqual(len(clipped[0]), 300)
+        self.assertTrue(clipped[0].startswith("x" * 200))
+
+        state = self._gated_state(
+            {"layoutLint": {"status": "error", "ok": False, "error": "RuntimeError: boom"}}
+        )
+        self.assertEqual(
+            orchestrator.status_payload(state)["documents"][0]["reasons"],
+            ["RuntimeError: boom"],
+        )
+
+    def test_status_reasons_collect_safety_and_layout_failures(self) -> None:
+        state = self._gated_state(
+            {
+                "planValidation": {"status": "error", "ok": False, "error": "plan load failed"},
+                "file": {"status": "read_error", "error": "OSError: disk went away"},
+                "layoutLint": {
+                    "status": "fail",
+                    "ok": False,
+                    "findings": [
+                        {"code": "EMPTY_SECTION", "message": "section has no paragraphs"},
+                        {"code": "BAD_STYLE"},
+                    ],
+                },
+                "editorOpenSafety": {
+                    "status": "fail",
+                    "ok": False,
+                    "errors": ["outer safety error"],
+                    "validatePackage": {
+                        "blockingErrors": ["missing section0.xml"],
+                        "errors": [{"message": "mimetype must come first"}],
+                    },
+                    "validateDocument": {"errors": ["document has no body"]},
+                    "reopen": {"error": "reopen produced no window"},
+                },
+            }
+        )
+        reasons = orchestrator.status_payload(state)["documents"][0]["reasons"]
+        self.assertIn("plan load failed", reasons)
+        self.assertIn("read_error", reasons)
+        self.assertIn("OSError: disk went away", reasons)
+        self.assertIn("EMPTY_SECTION: section has no paragraphs", reasons)
+        self.assertIn("BAD_STYLE", reasons)
+        self.assertIn("outer safety error", reasons)
+        self.assertIn("missing section0.xml", reasons)
+        self.assertIn("mimetype must come first", reasons)
+        self.assertIn("document has no body", reasons)
+        self.assertIn("reopen produced no window", reasons)
+        self.assertLessEqual(len(reasons), 10)
+
+    def test_status_reasons_tolerate_missing_or_misshapen_gate_result(self) -> None:
+        cases = (
+            None,
+            "not-a-mapping",
+            [],
+            7,
+            {"planValidation": "junk"},
+            {"planValidation": {"errors": None, "warnings": ["w"]}},
+            {"editorOpenSafety": {"validatePackage": []}},
+        )
+        for gate_result in cases:
+            state = self._gated_state(gate_result)
+            payload = orchestrator.status_payload(state)
+            self.assertEqual(payload["documents"][0]["reasons"], [])
+            self.assertEqual(payload["documents"][0]["errorCodes"], [])
+
+    def test_burst_start_environment_failure_reports_path_and_releases_lease(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["status"] = "VISUAL_QUEUED"
+        state["documents"][0]["state"] = "VISUAL_QUEUED"
+        orchestrator.atomic_write_json(self.state_path, state)
+        missing_exe = self.root / "Nowhere" / "Hwp.exe"
+        failure = CompletedProcess(
+            [],
+            2,
+            stdout=json.dumps(
+                {
+                    "ok": False,
+                    "failureCode": "ENVIRONMENT_PREFLIGHT_FAILED",
+                    "error": f"ValueError: Hwp.exe not found: {missing_exe}",
+                }
+            ),
+            stderr="",
+        )
+        with patch.object(orchestrator, "_run_command", return_value=failure):
+            with self.assertRaises(orchestrator.OrchestratorError) as caught:
+                orchestrator.burst_start(self.state_path, missing_exe)
+        message = str(caught.exception)
+        self.assertIn(str(missing_exe), message)
+        self.assertIn("ENVIRONMENT_PREFLIGHT_FAILED", message)
+        self.assertEqual(message.count("ENVIRONMENT_PREFLIGHT_FAILED"), 1)
+
+        self.assertFalse(orchestrator.burst_lock_path(self.state_path).exists())
+        after = orchestrator.load_state(self.state_path)
+        self.assertEqual(after["documents"][0]["state"], "VISUAL_QUEUED")
+        self.assertIsNone(after["burst"]["ownerNonce"])
+        self.assertFalse(after["burst"]["releasePending"])
+        self.assertNotEqual(after["status"], "RECOVERY_REQUIRED")
+
+        report = self._queue_report(after, environment="C" * 64)
+        with patch.object(orchestrator, "_run_queue", return_value=report), patch.object(
+            orchestrator, "_environment_fingerprint", return_value={"ok": True, "fingerprint": "C" * 64}
+        ), patch.object(orchestrator, "_open_next_live") as open_next:
+            result = orchestrator.burst_start(self.state_path)
+        self.assertTrue(result["ok"])
+        open_next.assert_called_once()
+
+    def test_burst_start_open_failure_keeps_lease(self) -> None:
+        self._enqueue()
+        state = orchestrator.load_state(self.state_path)
+        state["status"] = "VISUAL_QUEUED"
+        state["documents"][0]["state"] = "VISUAL_QUEUED"
+        orchestrator.atomic_write_json(self.state_path, state)
+        report = self._queue_report(state, environment="C" * 64)
+        open_failure = CompletedProcess(
+            [],
+            1,
+            stdout=json.dumps(
+                {
+                    "ok": False,
+                    "failureCode": "PRELAUNCH_SHA_MISMATCH",
+                    "error": "ValueError: document changed before launch",
+                }
+            ),
+            stderr="",
+        )
+        with patch.object(orchestrator, "_run_queue", return_value=report), patch.object(
+            orchestrator, "_environment_fingerprint", return_value={"ok": True, "fingerprint": "C" * 64}
+        ), patch.object(orchestrator, "_run_command", return_value=open_failure):
+            with self.assertRaises(orchestrator.OrchestratorError) as caught:
+                orchestrator.burst_start(self.state_path)
+        self.assertIn("document changed before launch", str(caught.exception))
+        self.assertTrue(orchestrator.burst_lock_path(self.state_path).exists())
+        self.assertEqual(orchestrator.load_state(self.state_path)["status"], "RECOVERY_REQUIRED")
 
     def test_public_source_has_no_private_path_or_secret_markers(self) -> None:
         repository = Path(__file__).resolve().parents[1]
