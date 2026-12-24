@@ -1791,6 +1791,12 @@ def _gate_reasons(gate: object) -> list[str]:
             findings if isinstance(findings, (list, tuple)) else [findings]
         )
         for finding in entries:
+            # Lint reports carry warnings even when they pass; warnings never reject a document.
+            if (
+                isinstance(finding, Mapping)
+                and str(finding.get("severity") or "").strip().lower() == "warning"
+            ):
+                continue
             text = _finding_text(finding)
             if text:
                 reasons.append(text)

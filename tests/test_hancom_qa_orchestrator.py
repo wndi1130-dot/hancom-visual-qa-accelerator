@@ -1023,6 +1023,23 @@ class OrchestratorTests(unittest.TestCase):
             ["RuntimeError: boom"],
         )
 
+    def test_status_reasons_are_not_hidden_behind_layout_warnings(self) -> None:
+        state = self._gated_state(
+            {
+                "layoutLint": {
+                    "status": "pass",
+                    "ok": True,
+                    "findings": [
+                        {"code": f"W{i}", "severity": "warning", "message": f"loose spacing {i}"}
+                        for i in range(12)
+                    ],
+                },
+                "editorOpenSafety": {"status": "fail", "ok": False, "errors": ["unsafe macro"]},
+            }
+        )
+        reasons = orchestrator.status_payload(state)["documents"][0]["reasons"]
+        self.assertEqual(reasons, ["unsafe macro"])
+
     def test_status_reasons_collect_safety_and_layout_failures(self) -> None:
         state = self._gated_state(
             {
